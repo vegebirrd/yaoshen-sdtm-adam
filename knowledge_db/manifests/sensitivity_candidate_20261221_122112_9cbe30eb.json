@@ -1,0 +1,62 @@
+{
+  "invocation_id": "sensitivity_candidate_20261221_122112_9cbe30eb",
+  "timestamp": "2026-12-21T12:21:12.833923",
+  "task_type": "sensitivity_candidate",
+  "model": {
+    "name": "deepseek-ai/DeepSeek-V4-Flash",
+    "version": "provider-reported-or-configured",
+    "temperature": 0.0,
+    "max_tokens": 4096,
+    "top_p": 1.0
+  },
+  "input_materials": [
+    {
+      "filename": "__sensitivity_context.json",
+      "sha256": "45fdfba416a639c46f2cc51edc31311b7105a16e316a261f4f2437754ac3e551",
+      "role": "sensitivity_context",
+      "characters": 21864
+    }
+  ],
+  "prompt": {
+    "template_version": "review-sensitivity-candidate-v2",
+    "variables": {
+      "confirmed_rule_count": 2,
+      "target_rule_id": "RULE-A9E8D5C168",
+      "confirmed_rule_ids": [
+        "RULE-A9E8D5C168",
+        "RULE-E473776089"
+      ],
+      "primary_snapshot_id": "UPLOADED-0043ef5a5fab4f19",
+      "prompt_characters": 26134
+    },
+    "full_prompt_sha256": "1bb508f36eaf5d80f0d386cb0bbedd362af09b97833df3d0b868ea74ee1bf32f",
+    "full_prompt_preview": "[已脱敏] sensitivity_candidate 请求，包含 1 份所选材料；正文未写入调用清单。"
+  },
+  "retrieval_config": null,
+  "component_versions": {
+    "sensitivity_candidate": "server-v2"
+  },
+  "validation_set_version": null,
+  "output": {
+    "format": "request_status",
+    "sha256": "3c144a7c07c9a2c2b4786ec7f416700d750a07605c2ecc9c50aca8ae9a694fd8",
+    "result": {
+      "task": "sensitivity_candidate",
+      "status": "request_failed"
+    },
+    "preview": "{'task': 'sensitivity_candidate', 'status': 'request_failed'}"
+  },
+  "execution": {
+    "success": false,
+    "error_message": "模型服务返回 HTTP 401；未采纳模型结果。服务端说明：Token is invalid.",
+    "execution_time_ms": 341.7396659997394,
+    "provider_request_id": null,
+    "provider_status_code": 401
+  },
+  "review": {
+    "reviewed": false,
+    "reviewer": null,
+    "decision": null,
+    "notes": null
+  }
+}

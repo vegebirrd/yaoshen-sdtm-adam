@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import mimetypes
 import csv
+import hashlib
+import re
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -12,23 +15,22 @@ from urllib.parse import unquote, urlparse
 from .agent import TASK_RULES as REQUIRED_RULES, run_review_agent
 from .documents import decode_upload, metadata_lineage, parse_define_xml, parse_sas_risks, propose_rules
 from .generation import TASKS, generate_sas
-from .llm import configured, review_with_model, safe_model_config
+from .estimand import review_estimands
+from .llm import configured, model_prompt_metadata, review_with_model, safe_model_config
 from .sdtm_review import (
+    _rule_candidates,
     _validate_documents,
     analyze_sdtm_review,
     assess_sensitivity_readiness,
+    has_study_orr_spec,
     generate_existing_adam_analysis_program,
     generate_sdtm_program,
     generate_sensitivity_program,
 )
 from .study_sensitivity import generate_study_sensitivity_programs
+from .sensitivity import generate_sensitivity_candidate, inspect_primary_program, snapshot_uploaded_primary
+from .sensitivity_plan import prepare_plan, generate_plan
 from .validation import compare_csv, inspect_sas_log
-from .sensitivity_demo import (
-    SYNTHETIC_DOCUMENTS,
-    decode_uploaded_synthetic_data,
-    run_synthetic_sensitivity_demo,
-)
-
 # 导入增强功能模块
 from .integration import (
     analyze_sdtm_review_enhanced,
@@ -43,6 +45,84 @@ from .impact_analysis import get_impact_analyzer
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web"
 MAX_REQUEST_BYTES = 20 * 1024 * 1024
+
+
+def _validate_ai_sensitivity_suggestions(
+    suggestions: object,
+    rules_by_id: dict[str, dict],
+    confirmed_rule_ids: set[str],
+    primary_text: str,
+    defined_fields: set[tuple[str, str]],
+    adjustment: dict[str, str],
+) -> tuple[list[dict], list[str]]:
+    """Verify model suggestions before showing them as usable candidates.
+
+    The model is allowed to propose text, but only exact source quotations and
+    unique source-code locations are returned as accepted candidates.  Invalid
+    suggestions are reported to the reviewer and are never passed to the SAS
+    generator.
+    """
+    if not isinstance(suggestions, list):
+        return [], ["模型返回的敏感性分析建议不是列表。"]
+    accepted: list[dict] = []
+    blockers: list[str] = []
+    dangerous = re.compile(
+        r"(?im)^\s*(?:%include\b|%sysexec\b|systask\b|call\s+system\b|"
+        r"x\s+[^=]|filename\b[^;]*\b(?:pipe|url|email)\b|proc\s+(?:http|soap)\b)"
+    )
+    for index, item in enumerate(suggestions[:10], 1):
+        if not isinstance(item, dict):
+            blockers.append(f"第 {index} 条模型建议不是对象，已丢弃。")
+            continue
+        text_limits = {"rule_id": 120, "evidence_quote": 4000, "before": 20000,
+                       "after": 20000, "affected_step": 500, "rationale": 1000}
+        if any(not isinstance(item.get(key), str) or not item[key].strip() or len(item[key]) > limit for key, limit in text_limits.items()):
+            blockers.append(f"第 {index} 条建议的规则、解释或代码缺失或格式不合要求，已丢弃。")
+            continue
+        rule_id = item["rule_id"].strip()
+        rule = rules_by_id.get(rule_id)
+        quote = str(item.get("evidence_quote", "")).strip()
+        before = str(item.get("before", ""))
+        after = str(item.get("after", ""))
+        if rule_id not in confirmed_rule_ids or not rule:
+            blockers.append(f"第 {index} 条建议未关联当前已确认规则，已丢弃。")
+            continue
+        normalized_quote = re.sub(r"\s+", " ", quote).casefold()
+        normalized_rule = re.sub(r"\s+", " ", str(rule.get("text", ""))).casefold()
+        if not quote or normalized_quote not in normalized_rule:
+            blockers.append(f"第 {index} 条建议的 SAP 引文无法在原文中回查，已丢弃。")
+            continue
+        if len(list(re.finditer(re.escape(before.strip()), primary_text))) != 1:
+            blockers.append(f"第 {index} 条建议的主程序片段无法唯一定位，已丢弃。")
+            continue
+        if before.strip() == after.strip() or dangerous.search(after) or re.search(r"(?i)\b(?:datalines4?|cards4?|parmcards4?)\s*;", after):
+            blockers.append(f"第 {index} 条建议的替换代码为空或包含外部调用，已丢弃。")
+            continue
+        fields = item.get("field_references")
+        if not isinstance(fields, list) or len(fields) > 30 or any(
+            not isinstance(field, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*", field)
+            or tuple(field.upper().split(".")) not in defined_fields for field in fields
+        ):
+            blockers.append(f"第 {index} 条建议未按要求声明来源字段，或列出的字段未在本轮 ADaM 定义中找到，已丢弃。")
+            continue
+        uncertainties = item.get("uncertainties", [])
+        if not isinstance(uncertainties, list) or uncertainties:
+            blockers.append(f"第 {index} 条建议仍有未解决条件，已暂缓采用。")
+            continue
+        accepted.append({
+            **{key: item[key] for key in text_limits},
+            **adjustment,
+            "field_references": fields,
+            "rule_id": rule_id,
+            "evidence_verified": True,
+            "code_location_verified": True,
+            "status": "待人工确认",
+            "rule_source": rule.get("source", ""),
+            "rule_location": rule.get("location", ""),
+        })
+    if not accepted and not blockers:
+        blockers.append("模型没有返回可核验的敏感性分析建议。")
+    return accepted, blockers
 
 
 def _completed_lineage_snapshot() -> dict:
@@ -247,84 +327,16 @@ class Handler(BaseHTTPRequestHandler):
                     model_source_indices,
                     body.get("model_task", "rule_candidates"),
                 ))
-            if path == "/api/sdtm/sensitivity-demo":
-                if body.get("no_clinical_data_attested") is not True:
-                    raise ValueError("请确认常规材料仅含元数据、规则文字和 SAS 源码，不含真实受试者记录或临床结果。")
-                if body.get("synthetic_data_attested") is not True:
-                    raise ValueError("请确认所选数据是本项目提供的虚构演示数据。")
-
-                docs = [decode_upload(item) for item in body.get("documents", [])]
-                uploads_match = len(docs) == len(SYNTHETIC_DOCUMENTS) and all(
-                    doc["filename"] in SYNTHETIC_DOCUMENTS
-                    and doc.get("role") == SYNTHETIC_DOCUMENTS[doc["filename"]][0]
-                    and doc.get("sha256") == SYNTHETIC_DOCUMENTS[doc["filename"]][1]
-                    for doc in docs
-                )
-                if not uploads_match or {doc["filename"] for doc in docs} != set(SYNTHETIC_DOCUMENTS):
-                    raise ValueError("请在本轮上传合成演示包中的 6 份配套材料，且不要混入真实研究材料。")
-
-                analysis = analyze_sdtm_review(docs)
-                rules_by_id = {rule["id"]: rule for rule in analysis["rules"]}
-                confirmed_rule_ids = body.get("confirmed_rule_ids", [])
-                analysis_rule_ids = body.get("analysis_rule_ids", [])
-                if not isinstance(confirmed_rule_ids, list) or not isinstance(analysis_rule_ids, list):
-                    raise ValueError("规则确认状态无效，请返回规则审阅和代码工作台重新检查。")
-                if not set(confirmed_rule_ids).issubset(rules_by_id):
-                    raise ValueError("确认的规则不属于当前上传的合成材料。")
-                if not any(
-                    rules_by_id[rule_id]["name"] == "敏感性分析"
-                    for rule_id in confirmed_rule_ids
-                ):
-                    raise ValueError("请先在规则审阅中核对并确认 SAP 的敏感性分析规则。")
-
-                generation_payload = {
-                    "analysis_task": body.get("analysis_task"),
-                    "analysis_mapping": body.get("analysis_mapping"),
-                    "analysis_rule_ids": analysis_rule_ids,
-                    "confirmed_rule_ids": confirmed_rule_ids,
-                    "analysis_scope_confirmed": body.get("analysis_scope_confirmed"),
-                }
-                mapping = generation_payload["analysis_mapping"]
-                expected_mapping = {
-                    "dataset": "ADSL",
-                    "population_flag": "FASFL",
-                    "treatment": "TRTA",
-                    "subject": "USUBJID",
-                    "response": "RESP",
-                    "population_value": "Y",
-                }
-                if not isinstance(mapping, dict) or any(
-                    mapping.get(key) != value for key, value in expected_mapping.items()
-                ):
-                    raise ValueError("本合成 SAP 的主分析字段应为 ADSL、FASFL、TRTA、USUBJID 和 RESP。")
-                if body.get("analysis_task") != "binary" or body.get("analysis_scope_confirmed") is not True:
-                    raise ValueError("请先在代码工作台完成本演示的二分类主分析配置并确认分析范围。")
-
-                candidate = generate_existing_adam_analysis_program(docs, generation_payload)
-                if body.get("primary_program_sha256") != candidate["program_sha256"]:
-                    raise ValueError("主分析候选程序与当前上传材料/规则选择不一致，请回到代码工作台重新生成。")
-                if body.get("primary_snapshot_id") != candidate["snapshot_id"]:
-                    raise ValueError("主分析程序快照已变化，请回到代码工作台重新生成后再继续。")
-
-                uploaded_data = decode_uploaded_synthetic_data(body.get("synthetic_data", {}))
-                result = run_synthetic_sensitivity_demo(
-                    uploaded_data,
-                    base_program_sha256=candidate["program_sha256"],
-                    snapshot_id=candidate["snapshot_id"],
-                )
-                result["confirmed_sensitivity_rule_ids"] = [
-                    rule_id for rule_id in confirmed_rule_ids
-                    if rules_by_id[rule_id]["name"] == "敏感性分析"
-                ]
-                result["confirmed_analysis_rule_ids"] = analysis_rule_ids
-                return self._json(200, result)
-            if path in {"/api/sdtm/analyze", "/api/sdtm/generate", "/api/sdtm/sensitivity", "/api/sdtm/sensitivity-readiness",
-                        "/api/sdtm/generate-study-sensitivity",
+            if path in {"/api/sdtm/analyze", "/api/sdtm/generate", "/api/sdtm/sensitivity", "/api/sdtm/sensitivity-readiness", "/api/sdtm/generate-sensitivity-candidate", "/api/sdtm/inspect-primary-program", "/api/sdtm/sensitivity-ai-suggest", "/api/sdtm/snapshot-primary-material",
+                        "/api/sdtm/generate-study-sensitivity", "/api/sdtm/sensitivity-plan",
                         "/api/sdtm/analyze-enhanced", "/api/sdtm/generate-enhanced", "/api/sdtm/generate-analysis",
-                        "/api/sdtm/trace", "/api/sdtm/material-change"}:
+                        "/api/sdtm/trace", "/api/sdtm/material-change", "/api/sdtm/estimands"}:
                 if body.get("no_clinical_data_attested") is not True:
                     raise ValueError("请确认所选材料仅包含元数据、经审评筛选的规则文字和 SAS 源码，不含临床数据记录。")
                 docs = [decode_upload(item) for item in body.get("documents", [])]
+
+                if path == "/api/sdtm/estimands":
+                    return self._json(200, review_estimands(docs, body))
 
                 # 原有端点
                 if path == "/api/sdtm/analyze":
@@ -335,8 +347,242 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, generate_existing_adam_analysis_program(docs, body))
                 if path == "/api/sdtm/sensitivity":
                     return self._json(200, generate_sensitivity_program(docs, body))
+                if path == "/api/sdtm/generate-sensitivity-candidate":
+                    if "scenarios" in body or "plan_id" in body:
+                        return self._json(200, generate_plan(docs, body))
+                    return self._json(200, generate_sensitivity_candidate(docs, body))
+                if path == "/api/sdtm/sensitivity-plan":
+                    return self._json(200, prepare_plan(docs, body))
+                if path == "/api/sdtm/snapshot-primary-material":
+                    if len(docs) != 1:
+                        raise ValueError("请为本次调整选择一份主要结果分析 SAS。")
+                    return self._json(200, snapshot_uploaded_primary(docs[0]))
+                if path == "/api/sdtm/sensitivity-ai-suggest":
+                    if body.get("model_use_confirmed") is not True:
+                        raise ValueError("请确认已获准将所选规则、元数据和主要程序发送给模型服务。")
+                    if body.get("primary_program_reviewed") is not True:
+                        raise ValueError("请先确认主要结果程序属于当前研究版本并已人工检查。")
+                    primary = body.get("primary_program") or {}
+                    if not isinstance(primary, dict):
+                        raise ValueError("主要结果程序快照格式无效。")
+                    primary_text = str(primary.get("text") or "")
+                    if not primary_text:
+                        raise ValueError("请先提供主要结果程序快照。")
+                    primary_review = inspect_primary_program(primary)
+                    primary_hash = primary_review["sha256"]
+                    if primary.get("structural_issues") or primary_review["blockers"]:
+                        raise ValueError("主要结果程序有结构缺项或占位，请回到程序复核补齐后再调用模型。")
+                    adjustment = body.get("adjustment") or {}
+                    if not isinstance(adjustment, dict):
+                        raise ValueError("调整口径格式无效。")
+                    model_adjustment = {}
+                    for key, label, limit in (("attribute", "调整属性", 300), ("primary_definition", "主要分析原口径", 1200), ("sensitivity_definition", "敏感性分析调整口径", 1200)):
+                        value = adjustment.get(key)
+                        if not isinstance(value, str) or not value.strip():
+                            raise ValueError(f"请填写{label}，再请求模型建议。")
+                        if len(value.strip()) > limit:
+                            raise ValueError(f"{label}不能超过 {limit} 个字符。")
+                        model_adjustment[key] = value.strip()
+                    if model_adjustment["primary_definition"] == model_adjustment["sensitivity_definition"]:
+                        raise ValueError("调整口径与主要分析原口径相同，无法形成敏感性分析。")
+                    if adjustment.get("specification_confirmed") is not True:
+                        raise ValueError("请确认调整属性和两种口径来自本研究获批材料。")
+                    docs, notes = _validate_documents(docs)
+                    if notes:
+                        raise ValueError("；".join(notes))
+                    main_sources = [doc["text"].replace("\r\n", "\n").replace("\r", "\n") for doc in docs
+                                    if doc["role"] == "main_analysis_sas"]
+                    if main_sources and main_sources != [primary_text]:
+                        raise ValueError("已登记主程序与所选快照不一致，请重新选择版本。")
+                    rules = _rule_candidates(docs)
+                    rules_by_id = {str(rule.get("id")): rule for rule in rules}
+                    selected_rule_ids = body.get("confirmed_rule_ids", [])
+                    if not isinstance(selected_rule_ids, list) or not all(isinstance(item, str) for item in selected_rule_ids):
+                        raise ValueError("规则确认记录格式无效。")
+                    confirmed_rule_ids = set(selected_rule_ids)
+                    if not confirmed_rule_ids.issubset(rules_by_id):
+                        raise ValueError("有规则不属于本轮资料，请返回规则审阅重新核对。")
+                    if len([r for r in rules if r["id"] in confirmed_rule_ids]) != len(confirmed_rule_ids):
+                        raise ValueError("有同名规则材料的多个版本，请先明确本轮使用的版本。")
+                    target_rule_id = body.get("target_rule_id")
+                    if target_rule_id is not None and (not isinstance(target_rule_id, str)
+                                                       or target_rule_id not in confirmed_rule_ids):
+                        raise ValueError("请为当前方案选择已核对的调整条款。")
+                    if target_rule_id:
+                        primary_ids = confirmed_rule_ids - {target_rule_id}
+                        if (len(primary_ids) != 1
+                                or rules_by_id[next(iter(primary_ids))]["text"].strip() != model_adjustment["primary_definition"]
+                                or rules_by_id[target_rule_id]["text"].strip() != model_adjustment["sensitivity_definition"]):
+                            raise ValueError("本次模型请求的主分析和调整条款与已核对原文不符，请重新选择。")
+                    confirmed_rules = [
+                        {key: rule.get(key, "") for key in ("id", "name", "source", "location", "text")}
+                        for rule_id, rule in rules_by_id.items()
+                        if rule_id in confirmed_rule_ids
+                    ]
+                    if not confirmed_rules:
+                        raise ValueError("请先在规则审阅中确认至少一条 SAP 规则。")
+                    define_summaries = []
+                    defined_fields: set[tuple[str, str]] = set()
+                    context_words = set(re.findall(r"\b[A-Za-z_][A-Za-z_0-9]*\b", "\n".join([
+                        primary_text, *model_adjustment.values(), *(rule["text"] for rule in confirmed_rules)
+                    ]).upper()))
+                    for define_doc in docs:
+                        if define_doc.get("role") != "adam_define" or define_doc.get("kind") != "xml":
+                            continue
+                        parsed_define = parse_define_xml(
+                            define_doc.get("text", ""), "adam_define", define_doc.get("filename", "")
+                        )
+                        fields = [field for field in parsed_define["variables"] if field["dataset"].upper() in context_words]
+                        if not fields:
+                            continue
+                        defined_fields.update((field["dataset"].upper(), field["variable"].upper()) for field in fields)
+                        define_summaries.append({
+                            "filename": define_doc.get("filename", ""),
+                            "metadata_version": parsed_define["metadata_version"],
+                            "fields": [
+                                {"dataset": field["dataset"], "variable": field["variable"], "label": field["label"][:160], "type": field["type"]}
+                                for field in fields
+                            ],
+                        })
+                    if not defined_fields:
+                        raise ValueError("未找到相关 ADaM 数据集的字段定义。请核对已上传的 ADaM define.xml，并在调整口径中写明涉及的数据集名。")
+                    context = {
+                        "primary_program": primary_text,
+                        "primary_snapshot_id": primary.get("snapshot_id"),
+                        "primary_sha256": primary_hash,
+                        "adjustment": model_adjustment,
+                        "confirmed_rules": confirmed_rules,
+                        "adam_definitions": define_summaries,
+                        "instructions": "只提出候选，不自动写回主程序，不运行 SAS。所有建议必须由审阅员确认。",
+                    }
+                    if target_rule_id:
+                        context["target_rule_id"] = target_rule_id
+                        context["instructions"] += "仅针对 target_rule_id 提出改动。其他条款用于核对主分析。"
+                    context_doc = {
+                        "filename": "__sensitivity_context.json",
+                        "kind": "json",
+                        "role": "sensitivity_context",
+                        "text": json.dumps(context, ensure_ascii=False, separators=(",", ":")),
+                    }
+                    model_documents = [context_doc]
+                    prompt_metadata = model_prompt_metadata(model_documents, task="sensitivity_candidate")
+                    prompt_config = {
+                        "template_version": "review-sensitivity-candidate-v2",
+                        "variables": {
+                            "confirmed_rule_count": len(confirmed_rules),
+                            "target_rule_id": target_rule_id,
+                            "confirmed_rule_ids": sorted(confirmed_rule_ids),
+                            "primary_snapshot_id": primary.get("snapshot_id"),
+                            "prompt_characters": prompt_metadata["prompt_characters"],
+                        },
+                        "full_prompt_sha256": prompt_metadata["full_prompt_sha256"],
+                        "preview": prompt_metadata["preview"],
+                        "component_versions": {"sensitivity_candidate": "server-v2"},
+                    }
+                    tracer = get_tracer()
+                    invocation_id = tracer.create_invocation(
+                        task_type="sensitivity_candidate",
+                        model_config=safe_model_config(),
+                        input_materials=[
+                            {
+                                "filename": item.get("filename", ""),
+                                "sha256": item["text_sha256"],
+                                "role": "sensitivity_context",
+                                "characters": item["characters_sent"],
+                            }
+                            for item in prompt_metadata["selected_files"]
+                        ],
+                        prompt_config=prompt_config,
+                    )
+                    started = time.perf_counter()
+                    try:
+                        model_result = review_with_model(model_documents, task="sensitivity_candidate")
+                    except Exception as exc:
+                        tracer.record_output(
+                            invocation_id,
+                            {"task": "sensitivity_candidate", "status": "request_failed"},
+                            output_format="request_status",
+                            success=False,
+                            error=str(exc)[:240],
+                            execution_time_ms=(time.perf_counter() - started) * 1000,
+                            provider_request_id=getattr(exc, "request_id", ""),
+                            provider_status_code=getattr(exc, "status_code", None),
+                        )
+                        raise
+                    suggestions, blockers = _validate_ai_sensitivity_suggestions(
+                        model_result.get("suggestions", []),
+                        rules_by_id,
+                        {target_rule_id} if target_rule_id else confirmed_rule_ids,
+                        primary_text,
+                        defined_fields,
+                        model_adjustment,
+                    )
+                    model_blockers = model_result.get("blockers", [])
+                    if isinstance(model_blockers, list):
+                        blockers.extend(item[:300] for item in model_blockers[:10] if isinstance(item, str) and item.strip())
+                    tracer.record_output(
+                        invocation_id,
+                        {
+                            "task": "sensitivity_candidate",
+                            "suggestion_count": len(suggestions),
+                            "blocker_count": len(blockers),
+                        },
+                        output_format="verified_sensitivity_candidates",
+                        success=True,
+                        execution_time_ms=(time.perf_counter() - started) * 1000,
+                        provider_request_id=str(model_result.get("request_id", "")),
+                        provider_status_code=model_result.get("provider_status_code"),
+                    )
+                    return self._json(200, {
+                        "status": "candidate_review_required" if suggestions else "blocked_no_verified_candidate",
+                        "model_status": "succeeded",
+                        "model_request_id": model_result.get("request_id", ""),
+                        "model_invocation_id": invocation_id,
+                        "model": model_result.get("model", ""),
+                        "task": "sensitivity_candidate",
+                        "prompt_sha256": prompt_metadata["full_prompt_sha256"],
+                        "suggestions": suggestions,
+                        "blockers": blockers,
+                        "note": "模型只提出修改候选；候选未批准、未写回主程序、未执行 SAS，也不代表统计结果已经验证。",
+                    })
+                if path == "/api/sdtm/inspect-primary-program":
+                    return self._json(200, inspect_primary_program(body.get("primary_program") or {}))
                 if path == "/api/sdtm/sensitivity-readiness":
-                    return self._json(200, assess_sensitivity_readiness(docs))
+                    docs, role_notes = _validate_documents(docs)
+                    if not has_study_orr_spec(docs):
+                        # The generic planner checks the actual rules and selected snapshot
+                        # together. Do not prescribe an unrelated study's fields here.
+                        return self._json(200, {
+                            "available_methods": ["generic", "manual"],
+                            "status": "awaiting_plan_review", "can_generate_study_program": False,
+                            "can_execute_or_validate_results": False, "checks": [],
+                            "sensitivity_variants": [], "blockers": role_notes,
+                            "note": "选择已核对的主分析和调整条款后，按本次主程序实际读入的表核对字段。",
+                        })
+                    primary = body.get("primary_program") or {}
+                    primary_text = str(primary.get("text") or "") if isinstance(primary, dict) else ""
+                    primary_hash = hashlib.sha256(primary_text.encode("utf-8")).hexdigest() if primary_text else ""
+                    primary_ready = bool(
+                        isinstance(primary, dict)
+                        and primary.get("snapshot_id")
+                        and primary.get("sha256") == primary_hash
+                    )
+                    if primary_ready:
+                        primary_ready = not (primary.get("structural_issues") or inspect_primary_program(primary)["blockers"])
+                    readiness = assess_sensitivity_readiness(
+                        docs,
+                        primary_program_ready=primary_ready,
+                        primary_program_source=primary_text if primary_ready else "",
+                    )
+                    # Method availability is a property of the supplied evidence,
+                    # independent of the number of adjustments the reviewer selects.
+                    readiness["available_methods"] = ["generic", "manual"]
+                    if readiness["sensitivity_variants"] and all(
+                        check["ready"] for check in readiness["checks"]
+                        if check["key"] in {"adam_definitions", "generator_fields"}
+                    ):
+                        readiness["available_methods"].append("study")
+                    return self._json(200, readiness)
                 if path == "/api/sdtm/generate-study-sensitivity":
                     return self._json(200, generate_study_sensitivity_programs(docs, body))
 

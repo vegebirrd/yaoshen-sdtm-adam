@@ -37,6 +37,7 @@ body{font-size:14px;line-height:1.75;color:var(--ink);background:var(--bg);-webk
 
 </style>
 <link rel="stylesheet" href="/zhihang-experiment.css">
+<link rel="stylesheet" href="/zhihang-estimand.css">
 <style>
 .intake-draft-entry{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:16px;padding:14px 16px;border:1px solid #e6e9db;border-radius:8px;background:#fbfcf6}
 .intake-draft-entry>div{display:grid;gap:4px}.intake-draft-entry b{font-size:12px;color:#596d4f}.intake-draft-entry span{font-size:10px;line-height:1.65;color:#86917d}
@@ -586,6 +587,10 @@ render=function(){
   }
 };
 nav=function(page){if(projectPages.has(page)&&page!=='overview'&&!hasProjectWorkspace()){intakeRequiredMessage();return;}beforeIntakeNav(page);};
-</script><script src="/zhihang-experiment.js"></script>
+</script>
+<script src="/zhihang-sensitivity.js"></script>
+<script src="/zhihang-sensitivity-plan.js"></script>
+<script src="/zhihang-estimand.js"></script>
+<script src="/zhihang-experiment.js"></script>
 </body>
 </html>

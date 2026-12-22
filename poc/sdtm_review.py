@@ -61,6 +61,98 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def is_test_source(source: str) -> bool:
+    """Provenance only. Never use a filename or test label to bypass validation."""
+    return bool(re.search(
+        r"(?i)ZHIHANG_WORKFLOW_DEMO_ONLY|DEMONSTRATION ONLY|DEMO[- ]ONLY|"
+        r"SOFTWARE TEST ONLY|SYNTHETIC (?:TEST|ORR)|仅供(?:软件|系统)?流程测试|仅用于(?:流程测试|演示)",
+        source,
+    ))
+
+
+def _explicit_template_markers(source: str) -> list[str]:
+    """Flag incomplete templates, independently of who generated the source."""
+    markers = []
+    patterns = (
+        (r"(?i)\b(?:poc|proof[- ]of[- ]concept)\s*template\b|PoC\s*模板", "源码注明 PoC 模板"),
+        (r"(?i)仅用于\s*PoC", "源码注明仅用于 PoC"),
+        (r"(?i)此程序为模板|本程序为模板|模板，需根据实际|template.*adjust", "源码注明需按实际研究补充模板"),
+    )
+    for pattern, label in patterns:
+        if re.search(pattern, source or ""):
+            markers.append(label)
+    return markers
+
+
+def _sas_without_comments(source: str) -> str:
+    code = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
+    return re.sub(r"(?m)^[ \t]*(?:%?\*)[^;]*;", " ", code)
+
+
+def _has_unconditional_abort(source: str) -> bool:
+    """Keep normal SAS input checks such as %if ... %then %do; %abort ...; %end;."""
+    code = re.sub(r'''(?:'(?:''|[^'])*'|"(?:""|[^"])*")''', " ", _sas_without_comments(source))
+    guarded_blocks = []
+    for statement in code.split(";"):
+        statement = statement.strip().lower()
+        if re.match(r"^%end\b", statement) and guarded_blocks:
+            guarded_blocks.pop()
+        if re.search(r"%do\b", statement):
+            guarded_blocks.append(bool(re.search(r"%(?:then|else)\s+%do\b", statement)))
+        if re.match(r"^%abort\s+cancel\b", statement) and not any(guarded_blocks):
+            return True
+    return False
+
+
+def primary_source_issues(source: str) -> list[str]:
+    """The same completeness checks apply to every baseline and every method."""
+    issues = _explicit_template_markers(source)
+    if re.search(r"(?i)(?:\bTODO\b|\bDRAFT ONLY\b|\bNOT RUN\b|\bPLACEHOLDER\b)", source) or _has_unconditional_abort(source):
+        issues.append("主程序存在 TODO、占位或中止语句，请先补齐。")
+    if "[文本已截断：" in source:
+        issues.append("主程序已被截断，请提供完整源码。")
+    steps = _parse_sas_steps(source, "primary.sas")[0]
+    if not any(step["kind"].startswith(("DATA ", "PROC ")) for step in steps):
+        issues.append("主程序未识别出 DATA 或 PROC 步骤。")
+    return issues
+
+
+def study_orr_primary_issues(source: str) -> list[str]:
+    """Flag explicit endpoint conflicts in the IRC Cheson/FAS workflow only."""
+    issues = primary_source_issues(source)
+    code = _sas_without_comments(source)
+    if re.search(r"%let\s+(?:out_put|domain)\s*=\s*adrs\s*;", code, re.I) and re.search(
+        r"%adam_final\s*\(", code, re.I
+    ) and not re.search(r"\b(?:set|from|join|data\s*=)\s*adam\.adrs\b", code, re.I):
+        issues.append("这份程序用于生成 ADRS。请放在申请人 SAS 源码栏，并另选汇总主要 ORR 结果的 SAS。")
+    elif re.search(r"\b(?:ORR14|BESTOR14|Lugano\s+2014)\b", code, re.I) and not re.search(
+        r"\b(?:ORR07|BESTOR07|Cheson\s+2007)\b", code, re.I
+    ):
+        issues.append("主程序只定位到 Lugano 2014。请提供 IRC Cheson 2007、FAS 的主要 ORR 分析程序。")
+    elif not re.search(r"\b(?:ADRS|ORR(?:07)?|BESTOR07)\b|客观缓解", code, re.I):
+        issues.append("未定位到 ADRS 或 ORR 主分析依据，请检查是否选错程序。其他终点请使用按主程序修改。")
+    return issues
+
+
+def study_orr_categories(source: str) -> dict[str, str]:
+    """Preserve explicit IRC category filters without guessing missing fields."""
+    code = _sas_without_comments(source)
+    categories = {}
+    for name in ("PARCAT1", "PARCAT2"):
+        values = {value.strip() for _, value in re.findall(
+            rf"""\b{name}\s*\)?\s*=\s*(['"])(.*?)\1""", code, re.I
+        )}
+        if len(values) > 1:
+            raise ValueError(f"主程序对 {name} 使用多种取值，无法唯一确定主分析筛选条件。请按主程序修改并核对。")
+        if not values:
+            continue
+        value = values.pop()
+        if name == "PARCAT2" and value.casefold() != "cheson 2007":
+            raise ValueError("主程序中的 PARCAT2 评估标准与 Cheson 2007 不一致，请核对主分析程序。")
+        categories[name] = value
+    return categories
+
+
 def _infer_role(document: dict[str, Any]) -> str:
     role = document.get("role", "")
     if role in ALLOWED_ROLES:
@@ -167,12 +259,40 @@ def _rule_candidates(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         current_pdf_page = None
         seen_rule_topics: set[tuple[str, str]] = set()
-        for line_no, line in enumerate(document.get("text", "").splitlines(), 1):
+        lines = document.get("text", "").splitlines()
+        line_index = 0
+        while line_index < len(lines):
+            line_no = line_index + 1
+            line = lines[line_index]
             quote = line.strip()
             page_marker = re.fullmatch(r"\[PDF 第 (\d+) 页\]", quote)
             if page_marker:
                 current_pdf_page = int(page_marker.group(1))
+                line_index += 1
                 continue
+            # PDF text extraction often wraps one SAP bullet over several
+            # physical lines. Keep the complete bullet as one searchable rule
+            # candidate while retaining its starting page and line location.
+            if document.get("kind") == "pdf" and re.match(r"^[•●▪◦]\s*", quote):
+                quote = re.sub(r"^[•●▪◦]\s*", "", quote).strip()
+                continuation_index = line_index + 1
+                continuation_parts = [quote]
+                while continuation_index < len(lines):
+                    continuation = lines[continuation_index].strip()
+                    if (
+                        not continuation
+                        or re.fullmatch(r"\[PDF 第 \d+ 页\]", continuation)
+                        or re.match(r"^[•●▪◦]\s*", continuation)
+                        or re.match(r"^\d+(?:\.\d+)+\.?\s+[A-Z]", continuation)
+                    ):
+                        break
+                    continuation_parts.append(continuation)
+                    continuation_index += 1
+                quote = re.sub(r"\s+", " ", " ".join(continuation_parts)).strip()
+                quote = re.sub(r"\s+([,.;:])", r"\1", quote)
+                line_index = continuation_index
+            else:
+                line_index += 1
             if (
                 not quote
                 or len(quote) < 8
@@ -182,6 +302,25 @@ def _rule_candidates(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ):
                 continue
             topics = [name for name, pattern in RULE_TOPIC_PATTERNS if re.search(pattern, quote, re.I)]
+            # A new endpoint can have no disease-specific topic in our index.
+            # Keep its explicit analysis instructions available for manual review.
+            if not topics:
+                if re.search(r"\bsensitivity (?:analyses|scenario|assessment)\b|敏感性(?:方案|检验|情景)", quote, re.I):
+                    topics = ["敏感性分析"]
+                elif re.search(r"\b(?:primary|main) (?:analys(?:is|es)|estimand|efficacy endpoint)\b|主要?分析|主估计目标", quote, re.I):
+                    topics = ["主要分析"]
+                elif re.search(r"\b(?:alternative|alternate|additional) (?:analysis|scenario)\b|替代(?:方案|分析)|补充分析", quote, re.I):
+                    topics = ["其他分析依据"]
+            if (
+                document.get("kind") == "pdf"
+                and quote.casefold().startswith("orr evaluated by irc")
+                and "same methods as described in section 5.2.8.1" in quote.casefold()
+                and ("fas" in quote.casefold() or "irc efficacy evaluable set" in quote.casefold())
+            ):
+                # A complete ORR sensitivity bullet can match several broad
+                # topic patterns. Keep one searchable row under its most
+                # useful review topic instead of duplicating the same rule.
+                topics = ["主要疗效与应答"]
             if not topics:
                 continue
             normalized_quote = re.sub(r"\s+", " ", quote).casefold()
@@ -1174,8 +1313,9 @@ def _sensitivity_variant_evidence(rule_docs: list[dict[str, Any]]) -> dict[str, 
         ("cheson_ircev", "cheson 2007", "irc efficacy evaluable set"),
         ("lugano_ircev", "lugano 2014", "irc efficacy evaluable set"),
     )
-    found: dict[str, dict[str, str]] = {}
+    best: dict[str, dict[str, str]] = {}
     for doc in rule_docs:
+        found: dict[str, dict[str, str]] = {}
         text = str(doc.get("text", ""))
         current_page = None
         section_active = False
@@ -1201,10 +1341,10 @@ def _sensitivity_variant_evidence(rule_docs: list[dict[str, Any]]) -> dict[str, 
                 continue
             if not section_active or not stripped:
                 continue
-            if stripped.startswith("•") or stripped.startswith("-"):
+            if stripped.startswith(("•", "●", "▪", "◦", "-")):
                 if current_lines:
                     chunks.append((current_location, " ".join(current_lines)))
-                current_lines = [stripped.lstrip("•- ").strip()]
+                current_lines = [stripped.lstrip("•●▪◦- ").strip()]
                 current_location = f"PDF 第 {current_page} 页" if current_page else "SAP 提取文本"
             elif current_lines and not re.search(r"Confidential Page", stripped, re.I):
                 current_lines.append(stripped)
@@ -1215,22 +1355,43 @@ def _sensitivity_variant_evidence(rule_docs: list[dict[str, Any]]) -> dict[str, 
         # source text later on the generation endpoint.
         if not chunks:
             chunks = [("SAP 提取文本", line.strip()) for line in text.splitlines() if line.strip()]
-        for variant_id, criterion, population in specs:
-            if variant_id in found:
+        for location, quote in chunks:
+            normalized = re.sub(r"\s+", " ", quote).casefold()
+            if not (re.search(r"\borr\b", normalized) and re.search(r"\birc\b", normalized)):
                 continue
-            for location, quote in chunks:
-                normalized = re.sub(r"\s+", " ", quote).casefold()
-                if criterion in normalized and population in normalized:
-                    found[variant_id] = {
-                        "source": str(doc.get("filename", "")),
-                        "location": location,
-                        "quote": re.sub(r"\s+", " ", quote).strip(),
-                    }
-                    break
-    return found
+            matches = [
+                key for key, criterion, population in specs
+                if criterion in normalized and re.search(r"\b" + population + r"\b", normalized)
+            ]
+            # One broad summary listing multiple methods is not three
+            # independent quotations. Do not mix different SAP versions.
+            if len(matches) == 1 and matches[0] not in found:
+                found[matches[0]] = {
+                    "source": str(doc.get("filename", "")),
+                    "source_sha256": doc.get("sha256", ""),
+                    "location": location,
+                    "quote": re.sub(r"\s+", " ", quote).strip(),
+                }
+        if len(found) > len(best):
+            best = found
+    return best
 
 
-def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, Any]:
+def has_study_orr_spec(documents: list[dict[str, Any]]) -> bool:
+    """Only enable the optional ORR profile for a compatible SAP."""
+    rules_text = "\n".join(doc.get("text", "") for doc in documents
+                           if doc.get("role") in {"screened_rules", "report_methods"})
+    normalized = re.sub(r"\s+", " ", rules_text).casefold()
+    return all(phrase in normalized for phrase in
+               ("lugano 2014", "cheson 2007", "sensitivity analysis", "efficacy evaluable set"))
+
+
+def assess_sensitivity_readiness(
+    documents: list[dict[str, Any]],
+    *,
+    primary_program_ready: bool = False,
+    primary_program_source: str = "",
+) -> dict[str, Any]:
     """Report evidence and input readiness for sensitivity-program work.
 
     This performs no patient-level analysis and never treats missing inputs as
@@ -1240,9 +1401,27 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
     define_docs = [doc for doc in documents if doc.get("role") == "adam_define"]
     rule_docs = [doc for doc in documents if doc.get("role") in {"screened_rules", "report_methods"}]
     main_programs = [doc for doc in documents if doc.get("role") == "main_analysis_sas"]
+    primary_sources = [doc.get("text", "") for doc in main_programs]
+    if primary_program_ready and primary_program_source:
+        primary_sources.append(primary_program_source)
+    primary_issues = []
+    categories = {}
+    for source in dict.fromkeys(primary_sources):
+        primary_issues.extend(study_orr_primary_issues(source))
+        if not primary_issues:
+            try:
+                categories = study_orr_categories(source)
+            except ValueError as error:
+                primary_issues.append(str(error))
+    if len(primary_sources) == 2 and len(main_programs) == 1 and (
+        primary_sources[0].replace("\r\n", "\n").replace("\r", "\n") != primary_sources[1]
+    ):
+        primary_issues.append("本次选择的主要结果程序和登记文件不一致，请重新确认程序版本。")
+    if len(main_programs) > 1:
+        primary_issues.append("已登记多份主程序，请在中心验证选择本次使用的版本。")
+    test_source = any(is_test_source(source) for source in primary_sources)
+    main_program_material_ready = (len(main_programs) == 1 or primary_program_ready) and not primary_issues
     table_shells = [doc for doc in documents if doc.get("role") in {"tfl", "table_shell"}]
-    rules_text = "\n".join(doc.get("text", "") for doc in rule_docs)
-    normalized_rules = re.sub(r"\s+", " ", rules_text).casefold()
 
     parsed_adam = [parse_define_xml(doc["text"], "adam_define", doc["filename"]) for doc in define_docs]
     definitions_by_file: list[dict[str, set[str]]] = []
@@ -1254,10 +1433,7 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
             )
         definitions_by_file.append(fields_by_dataset)
 
-    has_expected_sensitivity = all(
-        phrase in normalized_rules
-        for phrase in ("lugano 2014", "cheson 2007", "sensitivity analysis", "efficacy evaluable set")
-    )
+    has_expected_sensitivity = has_study_orr_spec(rule_docs)
     required_data_fields = {
         "ADSL": {"USUBJID", "FASFL", "IRCEVFL"},
         "ADRS": {"USUBJID", "PARAMCD", "RSEVAL", "AVALC"},
@@ -1290,29 +1466,31 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
 
     core_generator_fields = {
         "ADSL": {"USUBJID", "FASFL", "IRCEVFL", "COHORT"},
-        "ADRS": {"USUBJID", "PARAMCD", "AVALC", "RSEVAL", "RSEVALID", "DTYPE"},
+        "ADRS": {"USUBJID", "PARAMCD", "AVALC", "RSEVAL", "RSEVALID", "DTYPE", *categories},
     }
     generator_field_gaps: list[str] = []
     if not define_docs:
         generator_field_gaps.append("未提供 ADaM define.xml")
     else:
-        generator_matching_define = next((
+        generator_matching_defines = [
             fields for fields in definitions_by_file
             if all(
                 dataset in fields and required_fields.issubset(fields[dataset])
                 for dataset, required_fields in core_generator_fields.items()
             )
-        ), None)
+        ]
         combined_fields = {
             dataset: set().union(*(item.get(dataset, set()) for item in definitions_by_file))
             for dataset in core_generator_fields
         }
-        if generator_matching_define is None and all(
+        if len(generator_matching_defines) > 1:
+            generator_field_gaps.append("有多份适用的 ADaM define.xml，请仅保留本轮核对的版本。")
+        elif not generator_matching_defines and all(
             required_fields.issubset(combined_fields.get(dataset, set()))
             for dataset, required_fields in core_generator_fields.items()
         ):
             generator_field_gaps.append("ADSL 与 ADRS 生成字段分散在不同 define.xml 文件中，无法证明属于同一版本")
-        elif generator_matching_define is None:
+        elif not generator_matching_defines:
             for dataset, required_fields in core_generator_fields.items():
                 absent = sorted(required_fields - combined_fields.get(dataset, set()))
                 if absent:
@@ -1320,6 +1498,7 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
         else:
             generator_field_gaps = []
 
+    variant_evidence = _sensitivity_variant_evidence(rule_docs)
     checks = [
         {
             "key": "sap",
@@ -1343,25 +1522,35 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
         {
             "key": "primary_program",
             "title": "主要 ORR 分析程序材料",
-            "ready": bool(main_programs),
+            "ready": main_program_material_ready,
             "required_for_generation": True,
-            "detail": "已登记程序文件；仍须人工确认其研究版本、完整分析步骤、宏依赖和审阅状态。" if main_programs else "当前材料中没有单独登记的主要结果 ORR 分析程序；ADRS 衍生源码不能替代主分析程序。",
+            "detail": (
+                "请核对主程序。" + "；".join(primary_issues)
+                if primary_issues else
+                "主程序源码已标注测试用途，本轮候选仅供流程核对。"
+                if test_source else
+                "已登记主程序，请核对文件版本、分析人群、评估标准和统计步骤。"
+                if main_programs else
+                "已关联程序复核阶段的快照，请核对其与本研究主分析的对应关系。"
+                if primary_program_ready else
+                "在“资料与来源”第⑤栏登记主分析 SAS 并重新解析，或选用“程序复核”的主程序快照。ADRS 衍生源码只负责生成分析数据。"
+            ),
         },
         {
             "key": "tfl",
             "title": "对应 TFL / 表壳",
             "ready": bool(table_shells),
             "required_for_generation": False,
-            "detail": "已登记 TFL 或表壳材料；仍须逐项核对其与 SAP 的输出要求一致。" if table_shells else "当前材料中没有 TFL 或表壳，无法核对 ORR、BOR、置信区间及肿瘤缩小汇总要求。",
+            "detail": "已登记 TFL 或表壳材料；仍须逐项核对其与 SAP 的输出要求一致。" if table_shells else "未提供表壳，可继续生成源码。最终表格版式待核对。",
         },
         {
             "key": "variants",
             "title": "三种组合的文字候选",
-            "ready": has_expected_sensitivity,
+            "ready": has_expected_sensitivity and len(variant_evidence) == 3,
             "required_for_generation": True,
             "detail": "识别到候选组合：Lugano 2014 / FAS、Cheson 2007 / IRC 疗效可评价集、Lugano 2014 / IRC 疗效可评价集；须按完整 SAP 人工确认。"
-            if has_expected_sensitivity
-            else "材料未能同时定位评估标准、敏感性分析和疗效可评价集的依据。",
+            if has_expected_sensitivity and len(variant_evidence) == 3
+            else "尚未逐条定位三项 ORR 方案。其他研究可选择按主程序修改。",
         },
         {
             "key": "center_execution",
@@ -1386,14 +1575,14 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
     return {
         "status": "ready_for_expert_configuration" if can_generate else "blocked_missing_inputs",
         "can_generate_study_program": can_generate,
-        "program_generator_status": "三方案候选程序生成器已实现；仍需逐项确认规则、字段取值和研究配置。",
+        "program_generator_status": "三方案必需材料已找到，请核对具体规则和字段。" if can_generate else "生成前请先补齐必需材料。",
         "can_execute_or_validate_results": False,
         "sensitivity_variants": [
             {"assessment": "IRC Lugano 2014", "population": "FAS", "outputs": "ORR、BOR、靶病灶最大及各访视肿瘤缩小汇总与清单"},
             {"assessment": "IRC Cheson 2007", "population": "IRC 疗效可评价集", "outputs": "ORR、BOR"},
             {"assessment": "IRC Lugano 2014", "population": "IRC 疗效可评价集", "outputs": "ORR、BOR"},
-        ] if has_expected_sensitivity else [],
-        "variant_evidence_candidates": _sensitivity_variant_evidence(rule_docs),
+        ] if has_expected_sensitivity and len(variant_evidence) == 3 else [],
+        "variant_evidence_candidates": variant_evidence,
         "checks": checks,
         "blockers": blockers,
         "materials": {
@@ -1402,5 +1591,6 @@ def assess_sensitivity_readiness(documents: list[dict[str, Any]]) -> dict[str, A
             "main_analysis_programs": [doc["filename"] for doc in main_programs],
             "table_shells": [doc["filename"] for doc in table_shells],
         },
+        "test_source": test_source,
         "note": "本页是材料前置检查。‘已找到’只表示文件或候选字段存在，不代表规则、研究版本、字段编码或程序已经批准；三种组合仍须对照完整 SAP 由专家确认。",
     }

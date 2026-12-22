@@ -609,6 +609,15 @@
 .zh-study-sens-results {display:grid;gap:14px;margin-top:12px}
 .zh-study-sens-result {margin:0;border:1px solid #dce7e1;box-shadow:none}
 .zh-study-sens-result pre {max-height:560px;overflow:auto;white-space:pre-wrap}
+.zh-study-sens-config,.zh-study-sens-result,#zh-study-output {overflow-wrap:anywhere;scroll-margin-top:86px}
+.zh-study-sens-config summary,#zh-study-output summary {cursor:pointer;color:#285e48;margin:10px 0;font-size:13px}
+.zh-study-sens-config .zh-study-sens-field,.zh-study-sens-config p,#zh-study-output .zh-exp-card p,#zh-study-status {font-size:13px;line-height:1.6;color:#40534d}
+.zh-study-sens-config .zh-study-sens-evidence textarea {line-height:1.55;min-height:92px;resize:vertical}
+#zh-study-output .zh-study-sens-result .btn {margin-top:8px}
+.zh-generic-sens .zh-sens-patch {margin:14px 0;padding:14px;border:1px solid #d6e4dc;border-radius:10px;background:#fbfdfb}
+.zh-generic-sens .zh-sens-patch textarea {font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.5}
+.zh-sens-result {margin-top:16px;border:1px solid #cbded2;box-shadow:none}
+.zh-sens-result pre {max-height:560px;overflow:auto;white-space:pre-wrap}
 @media (max-width:720px) {.zh-study-sens-grid {grid-template-columns:1fr}}
 
 .zh-exp-downloads a {
@@ -1172,3 +1181,37 @@
     padding: 14px;
   }
 }
+
+/* Review alternatives against one primary program in Center validation. */
+.zh-plan-section, .zh-plan-scenario, .zh-plan-result, #zh-plan-message, #zh-plan-error {
+  scroll-margin-top: 86px;
+  overflow-wrap: anywhere;
+}
+.zh-plan-section fieldset {border:0;min-width:0;margin:0;padding:0}
+.zh-plan-section h3 {color:#224c3d;margin:0 0 8px;font-size:16px;line-height:1.55}
+.zh-plan-section h4 {font-size:14px;color:#234c3d;margin:16px 0 4px}
+.zh-plan-section small,.zh-plan-section .zh-exp-hint {font-size:12px;line-height:1.55;color:#516c60}
+.zh-plan-section .zh-study-sens-field input,.zh-plan-section .zh-study-sens-field select {font-size:14px}
+.zh-plan-section .zh-plan-quote {background:#f1f7f4;padding:11px 14px;border-left:3px solid #63917b;margin:10px 0 12px}
+.zh-plan-section .zh-plan-quote p {margin:3px 0 0;color:#204337}
+.zh-plan-section .zh-plan-rules {max-height:350px;overflow:auto;border:1px solid #dae7df;border-radius:8px;margin:12px 0}
+.zh-plan-section .zh-plan-filter {padding:8px;width:min(100%,520px);border:1px solid #c7d7ce;border-radius:6px}
+.zh-plan-section .zh-plan-row {display:flex;align-items:flex-start;gap:10px;line-height:1.7;font-size:13px;color:#25453c;cursor:pointer;padding:12px 14px}
+.zh-plan-section .zh-plan-row[hidden] {display:none}
+.zh-plan-section .zh-plan-row + .zh-plan-row {border-top:1px solid #e6ede8}
+.zh-plan-section .zh-plan-row:has(:checked) {background:#ebf6f0}
+.zh-plan-section .zh-plan-row input {accent-color:#246442;flex:none;width:15px;height:15px;margin-top:3px}
+.zh-plan-section .zh-plan-row small {display:block;margin-bottom:3px}
+.zh-plan-scenario,.zh-plan-result {margin:18px 0 10px;padding:18px;border:1px solid #ccded3;border-radius:10px;background:white}
+.zh-plan-section .zh-plan-locations {margin-top:8px;font-size:12px;line-height:1.5;color:#336749}
+.zh-plan-section .zh-plan-locations p {font-size:12px;margin:3px 0}
+.zh-plan-section .zh-plan-edit {border-top:1px solid #e4ede8;padding-top:12px;margin-top:8px}
+.zh-plan-edit .zh-study-sens-grid textarea {resize:vertical;font-size:13px;line-height:1.6;font-family:inherit}
+.zh-plan-section .zh-plan-edit .zh-study-sens-grid:nth-last-child(2) textarea {font-family:Menlo,monospace;font-size:13px;background:#f8faf9}
+.zh-plan-section .zh-plan-edit .zh-study-sens-grid:nth-last-child(2) label:last-child textarea {background:#f1faf4;border-color:#accdbb}
+.zh-plan-section .zh-plan-ai {margin-top:14px}
+.zh-plan-section .zh-plan-check {margin:16px 0 2px;background:#f8faf9;border-radius:8px}
+.zh-plan-section .zh-plan-buttons {display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;align-items:center}
+.zh-plan-section .zh-plan-result pre {font:13px/1.6 Menlo,monospace;white-space:pre-wrap;max-height:480px}
+.zh-plan-section .zh-plan-result .zh-plan-diff {background:#f4f8f6;border:1px solid #dde9e1;color:#204334}
+.zh-plan-section ul.zh-exp-notice {list-style:disc;padding-left:28px;font-size:13px}

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3" ODMVersion="1.3.2" FileOID="OD.TTE-FLAG" FileType="Snapshot" CreationDateTime="2026-01-01T00:00:00Z">
+  <Study OID="ST.TTE-FLAG">
+    <GlobalVariables>
+      <StudyName>TTE-FLAG</StudyName>
+      <StudyDescription>虚构研究，仅供工作台流程测试的元数据摘录</StudyDescription>
+      <ProtocolName>TTE-FLAG</ProtocolName>
+    </GlobalVariables>
+    <MetaDataVersion OID="MDV.TTE-FLAG.1" Name="TTE-FLAG ADaM">
+      <ItemGroupDef OID="IG.ADTTE" Name="ADTTE" Repeating="Yes" IsReferenceData="No">
+        <ItemRef ItemOID="IT.ADTTE.USUBJID" OrderNumber="1" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.PARAMCD" OrderNumber="2" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.FASFL" OrderNumber="3" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.TRT01P" OrderNumber="4" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.AVAL" OrderNumber="5" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.CNSR" OrderNumber="6" Mandatory="Yes"/>
+        <ItemRef ItemOID="IT.ADTTE.CNSR_ALT" OrderNumber="7" Mandatory="Yes"/>
+      </ItemGroupDef>
+      <ItemDef OID="IT.ADTTE.USUBJID" Name="USUBJID" DataType="text">
+        <Description><TranslatedText xml:lang="zh">受试者唯一编号</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.PARAMCD" Name="PARAMCD" DataType="text">
+        <Description><TranslatedText xml:lang="zh">指标编码</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.FASFL" Name="FASFL" DataType="text">
+        <Description><TranslatedText xml:lang="zh">全分析人群标志，Y 表示纳入</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.TRT01P" Name="TRT01P" DataType="text">
+        <Description><TranslatedText xml:lang="zh">计划治疗组别</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.AVAL" Name="AVAL" DataType="float">
+        <Description><TranslatedText xml:lang="zh">从起点至观察终点的天数</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.CNSR" Name="CNSR" DataType="integer">
+        <Description><TranslatedText xml:lang="zh">主分析删失标志，1 为删失，0 为事件</TranslatedText></Description>
+      </ItemDef>
+      <ItemDef OID="IT.ADTTE.CNSR_ALT" Name="CNSR_ALT" DataType="integer">
+        <Description><TranslatedText xml:lang="zh">另一判定方案的删失标志，1 为删失，0 为事件</TranslatedText></Description>
+      </ItemDef>
+    </MetaDataVersion>
+  </Study>
+</ODM>

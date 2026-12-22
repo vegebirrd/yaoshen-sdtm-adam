@@ -17,6 +17,8 @@ const zhRoleLabels = {
 const zhState = {
   files: [],
   result: null,
+  estimand: null,
+  parseRevision: 0,
   agentReview: null,
   agentTask: 'baseline',
   agentModelTask: 'rule_candidates',
@@ -58,22 +60,34 @@ const zhState = {
   mappings: [],
   primary: null,
   sensitivity: null,
+  sensitivityError: '',
+  sensitivityBusy: false,
   sensitivityReadiness: null,
   sensitivityReadinessLoading: false,
   sensitivityReadinessError: '',
+  sensitivityUploadedPrimary: null,
+  sensitivityPrimarySource: '',
+  sensitivityPrimaryEpoch: 0,
+  sensitivityReviewSnapshot: null,
+  sensitivityReviewInFlight: null,
+  sensitivityAiEpoch: 0,
+  sensitivityPrimaryReview: null,
+  sensitivityPrimaryReviewError: '',
+  sensitivityAiResult: null,
+  sensitivityAiBusy: false,
+  sensitivityAiError: '',
+  sensitivityAiConsent: false,
+  sensitivityAiRuleIds: new Set(),
+  sensitivityMethod: 'generic',
+  sensitivityPlan: null,
+  sensitivityReadinessEpoch: 0,
+  studySensitivityEpoch: 0,
+  studyInputs: {},
+  sensitivityPatches: [{rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''}],
+  sensitivityAdjustment: {attribute:'',primary_definition:'',sensitivity_definition:'',specification_confirmed:false,primary_reviewed:false},
   studySensitivity: null,
   studySensitivityError: '',
   studySensitivityBusy: false,
-  studySensitivityQuote: '',
-  studySensitivityRuleId: '',
-  studySensitivityRules: {},
-  studySensitivityQuotes: {},
-  sensitivityDemo: null,
-  sensitivityDemoLoading: false,
-  sensitivityDemoError: '',
-  syntheticDataFile: null,
-  syntheticDataAttested: false,
-  syntheticDataError: '',
   busy: false,
   attested: false,
   error: '',
@@ -110,8 +124,14 @@ function zhSetSlotFiles(slot, input) {
     existingKeys.add(key);
     return true;
   });
-  addedFiles.forEach(file => zhState.files.push({file, slot, role: roles[slot]}));
-  zhInvalidateAnalysis();
+  addedFiles.forEach(file => {
+    const role = roles[slot];
+    zhState.files.push({file, slot, role});
+  });
+  if (addedFiles.length) {
+    zhInvalidateAnalysis();
+    zhState.attested = false;
+  }
   if (!addedFiles.length && incomingFiles.length) {
     zhState.error = '这些文件已在本轮材料列表中，没有重复添加。';
   }
@@ -127,6 +147,12 @@ function zhRenderSources() {
 }
 
 function zhInvalidateAnalysis() {
+  zhState.parseRevision++;
+  zhState.estimand=null;
+  zhState.sensitivityUploadedPrimary = null;
+  zhState.sensitivityPrimarySource = '';
+  zhState.sensitivityPrimaryEpoch++;
+  zhResetSensitivityWork();
   zhState.result = null;
   zhState.agentReview = null;
   zhState.agentModelSourceIndexes.clear();
@@ -139,14 +165,22 @@ function zhInvalidateAnalysis() {
   zhState.mappings = [];
   zhState.primary = null;
   zhState.sensitivity = null;
+  zhState.sensitivityError = '';
+  zhState.sensitivityBusy = false;
   zhState.sensitivityReadiness = null;
   zhState.sensitivityReadinessLoading = false;
   zhState.sensitivityReadinessError = '';
+  zhState.sensitivityPrimaryReview = null;
+  zhState.sensitivityPrimaryReviewError = '';
+  zhState.sensitivityAiResult = null;
+  zhState.sensitivityAiBusy = false;
+  zhState.sensitivityAiError = '';
+  zhState.sensitivityAiConsent = false;
+  zhState.sensitivityAiRuleIds.clear();
+  zhState.sensitivityPatches = [{rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''}];
+  zhState.sensitivityAdjustment = {attribute:'',primary_definition:'',sensitivity_definition:'',specification_confirmed:false,primary_reviewed:false};
   zhState.studySensitivity = null;
   zhState.studySensitivityError = '';
-  zhState.studySensitivityQuote = '';
-  zhState.sensitivityDemo = null;
-  zhState.sensitivityDemoError = '';
   zhState.endpointTrace = null;
   zhState.endpointTraceError = '';
   zhState.lineageShowHistorical = false;
@@ -182,7 +216,7 @@ function zhWorkflowRail(activePage) {
     zhState.result ? '已解析 · 来源待核 ' + zhState.result.lineage.unresolved.length : '等待上传',
     zhState.result ? zhState.result.rules.length + ' 条规则候选' : '等待资料解析',
     zhState.primary ? zhState.primary.status : '待确认映射',
-    zhState.sensitivity ? zhState.sensitivity.status : '等待中心复算'
+    zhValidationStatus()
   ];
   return `<section class="zh-exp-rail"><div class="zh-rail-heading"><b>SDTM→ADaM 审评流程</b><span>沿用当前智航工作台入口分步完成</span></div><div class="zh-rail-grid">${zhStages.map((stage,index)=>`<button class="zh-rail-step ${activeStage===index?'active':''} ${index<activeStage?'past':''}" onclick="zhChangeEntry('${stage.page}')"><span class="zh-rail-number">${index+1}</span><span class="zh-rail-text"><b>${zhEsc(stage.title)}</b><small>${zhEsc(statuses[index])}</small></span>${index<zhStages.length-1?'<i aria-hidden="true">→</i>':''}</button>`).join('')}</div></section>`;
 }
@@ -191,13 +225,9 @@ function zhStatus(kind, text) {
   return `<span class="zh-exp-status ${kind}">${zhEsc(text)}</span>`;
 }
 
-function zhInvalidateSyntheticResult() {
-  zhState.sensitivityDemo = null;
-  zhState.sensitivityDemoError = '';
-}
 
 function zhSavedFilesTable() {
-  if (!zhState.files.length) return `<div class="zh-exp-empty">尚未选择材料。可以先上传目前已有的 define.xml，再逐步补充 SAP 和申请人 SAS。17 份 .txt 格式 SAS 文件可放在 SAS 源码栏。</div>`;
+  if (!zhState.files.length) return `<div class="zh-exp-empty">尚未选择材料。可以先上传目前已有的 define.xml，再逐步补充 SAP 和申请人 SAS。衍生程序放在④，主分析程序放在⑤。</div>`;
   return `<div class="zh-exp-table-wrap"><table class="zh-exp-table"><thead><tr><th>文件</th><th>材料用途</th><th>大小</th><th></th></tr></thead><tbody>${zhState.files.map((item,index)=>`<tr><td>${zhEsc(item.file.name)}</td><td>${zhEsc(zhRoleLabels[item.role])}</td><td>${Math.ceil(item.file.size/1024)} KB</td><td><button class="zh-exp-link-button" onclick="zhRemoveFile(${index})">移除</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 
@@ -205,7 +235,12 @@ function zhUploadPanel() {
   const counts = Object.fromEntries(['sdtm','adam','rules','sas','mainSas','tfl'].map(slot => [slot, zhState.files.filter(item => item.slot === slot).length]));
   const hasDefine = counts.sdtm + counts.adam > 0;
   const missing = zhMissingMaterials();
-  return `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>在本次研究资料入口添加材料</h2><p>可以分阶段上传。先有 SDTM 或 ADaM define.xml 中任意一类即可解析已有材料，之后可补充另一类、SAP 或 SAS。</p></div>${zhState.result?zhStatus('ok','已解析'):zhStatus(hasDefine?'warn':'neutral',hasDefine?'可进行资料解析':'等待 define.xml')}</div><div class="zh-exp-slot-help"><b>材料齐备程度</b><span>只有 SDTM：可看源数据定义，暂不能形成到 ADaM 的完整来源关系。</span><span>只有 ADaM：可看目标数据定义和待核来源。</span><span>两类都有：可检查 define.xml 明示的 SDTM→ADaM 来源关系。</span><span>SAP 和申请人源码用于规则、衍生核对；主要分析程序与 TFL 表壳可单独补充，用于评估敏感性分析准备情况。</span></div><div class="zh-slot-grid"><label class="zh-slot"><b>① SDTM define.xml <span>已加 ${counts.sdtm} 份</span></b><small>SDTM 源数据域和变量说明。当前没有时可先用 ADaM 开始部分解析。</small><input type="file" multiple accept=".xml" onchange="zhSetSlotFiles('sdtm',this)"></label><label class="zh-slot"><b>② ADaM define.xml <span>已加 ${counts.adam} 份</span></b><small>ADaM 分析数据集和变量来源。当前没有时可先用 SDTM 开始部分解析。</small><input type="file" multiple accept=".xml" onchange="zhSetSlotFiles('adam',this)"></label><label class="zh-slot"><b>③ SAP / 规则材料 <span>已加 ${counts.rules} 份</span></b><small>经审评筛选的 SAP、方案或规则摘录，支持 PDF、DOCX、TXT 或 MD。</small><input type="file" multiple accept=".pdf,.docx,.txt,.md" onchange="zhSetSlotFiles('rules',this)"></label><label class="zh-slot"><b>④ 申请人 SAS 源码 <span>已加 ${counts.sas} 份</span></b><small>SAS 或以 TXT 保存的程序。选择 TXT 后系统按源码处理。</small><input type="file" multiple accept=".sas,.txt" onchange="zhSetSlotFiles('sas',this)"></label><label class="zh-slot"><b>⑤ 主要结果分析 SAS <span>已加 ${counts.mainSas} 份</span></b><small>敏感性分析需要以已审阅的主要结果程序为基准。只上传程序源码，不上传患者记录。</small><input type="file" multiple accept=".sas,.txt" onchange="zhSetSlotFiles('mainSas',this)"></label><label class="zh-slot"><b>⑥ TFL / 表壳说明 <span>已加 ${counts.tfl} 份</span></b><small>可上传获批的 DOCX、PDF、TXT 或 MD 表格要求/表壳。当前不接收含患者结果的 Excel 或真实 TFL 数据文件。</small><input type="file" multiple accept=".docx,.pdf,.txt,.md" onchange="zhSetSlotFiles('tfl',this)"></label></div>${zhSavedFilesTable()}<label class="zh-exp-attest"><input type="checkbox" ${zhState.attested?'checked':''} onchange="zhState.attested=this.checked;zhState.error='';zhRenderSources()"><span>我确认所选材料仅含元数据、SAP/规则文字和 SAS 源码，不含真实受试者记录或临床结果数据。</span></label><div class="zh-exp-actions"><button class="btn primary" onclick="zhAnalyze()" ${!hasDefine||!zhState.attested||zhState.busy?'disabled':''}>${zhState.busy?'正在解析…':'解析目前已上传材料'}</button><span class="zh-exp-hint">${hasDefine?`可以开始解析。${missing.length?'后续待补：'+zhEsc(missing.join('、')):'当前阶段材料齐全。'}`:'先上传 SDTM 或 ADaM define.xml 任意一种即可开始。'}</span></div>${zhState.error?`<div class="zh-exp-error">${zhEsc(zhState.error)}</div>`:''}</section>`;
+  const readyForSensitivity = counts.adam && counts.rules && counts.mainSas;
+  const parseHint = readyForSensitivity
+    ? '已登记敏感性编程所需的三类材料。解析后可在“估计目标”核对主分析和调整条款。'
+    : hasDefine ? '可以开始解析。'+(missing.length?'其他环节所需材料包括 '+missing.join('、'):'当前阶段材料齐全。')
+    : counts.rules?'可以先解析 SAP，核对规则与估计目标。':'请在第③栏添加 SAP 或研究方案，也可从 define.xml 开始。';
+  return `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>在本次研究资料入口添加材料</h2><p>请按下方材料用途选择并登记本轮文件。</p></div>${zhState.result?zhStatus('ok','已解析'):zhStatus(hasDefine||counts.rules?'warn':'neutral',hasDefine||counts.rules?'可进行资料解析':'等待资料')}</div><div class="zh-slot-grid"><label class="zh-slot"><b>① SDTM define.xml <span>已加 ${counts.sdtm} 份</span></b><small>SDTM 源数据域和变量说明。当前没有时可先用 ADaM 开始部分解析。</small><input type="file" multiple accept=".xml" data-zh-slot="sdtm" onchange="zhSetSlotFiles('sdtm',this)"></label><label class="zh-slot"><b>② ADaM define.xml <span>已加 ${counts.adam} 份</span></b><small>ADaM 分析数据集和变量来源。当前没有时可先用 SDTM 开始部分解析。</small><input type="file" multiple accept=".xml" data-zh-slot="adam" onchange="zhSetSlotFiles('adam',this)"></label><label class="zh-slot"><b>③ SAP / 规则材料 <span>已加 ${counts.rules} 份</span></b><small>经审评筛选的 SAP、方案或规则摘录，支持 PDF、DOCX、TXT 或 MD。</small><input type="file" multiple accept=".pdf,.docx,.txt,.md" data-zh-slot="rules" onchange="zhSetSlotFiles('rules',this)"></label><label class="zh-slot"><b>④ 申请人 SAS 源码 <span>已加 ${counts.sas} 份</span></b><small>SAS 或以 TXT 保存的程序。选择 TXT 后系统按源码处理。</small><input type="file" multiple accept=".sas,.txt" data-zh-slot="sas" onchange="zhSetSlotFiles('sas',this)"></label><label class="zh-slot"><b>⑤ 主要结果分析 SAS（无主程序快照时使用） <span>已加 ${counts.mainSas} 份</span></b><small>用于中心验证。请选择计算主要终点的程序，衍生数据集的源码放在④。</small><input type="file" multiple accept=".sas,.txt" data-zh-slot="mainSas" onchange="zhSetSlotFiles('mainSas',this)"></label><label class="zh-slot"><b>⑥ TFL / 表壳说明（可选） <span>已加 ${counts.tfl} 份</span></b><small>用于核对结果展示形式，不是生成敏感性 SAS 候选的必要材料。</small><input type="file" multiple accept=".docx,.pdf,.txt,.md" data-zh-slot="tfl" onchange="zhSetSlotFiles('tfl',this)"></label></div>${zhSavedFilesTable()}<label class="zh-exp-attest"><input type="checkbox" ${zhState.attested?'checked':''} onchange="zhState.attested=this.checked;zhState.error='';zhRenderSources()"><span>我确认所选材料仅含元数据、SAP/规则文字和 SAS 源码，不含真实受试者记录或临床结果数据。</span></label><div class="zh-exp-actions"><button class="btn primary" onclick="zhAnalyze()" ${(!hasDefine&&!counts.rules)||!zhState.attested||zhState.busy?'disabled':''}>${zhState.busy?'正在解析…':'解析目前已上传材料'}</button><span class="zh-exp-hint">${zhEsc(parseHint)}</span>${zhState.result&&counts.rules?'<button class="btn" onclick="nav(\'estimand\')">核对估计目标 →</button>':''}</div>${zhState.error?`<div class="zh-exp-error">${zhEsc(zhState.error)}</div>`:''}</section>`;
 }
 
 function zhMissingMaterials() {
@@ -252,7 +287,7 @@ function zhStageGuide(stage) {
       title: '第 1 步｜资料解析',
       goal: '把可用 define.xml、SAP 规则文字和申请人 SAS 放进同一研究任务，生成可追溯的材料清单。',
       inspect: '看两类 define.xml 是否都已提供、数据集数量是否合理、来源关系和待核来源数量；再看 SAP 候选及 SAS 步骤是否为 0。',
-      done: 'define.xml 中至少一种已解析。若要检查 SDTM→ADaM 来源，SDTM 和 ADaM 两类都需有。缺 SAP 或 SAS 时先补材料，再重新解析。',
+      done: '只需核对估计目标时可先解析 SAP。检查 SDTM→ADaM 来源需要两类 define.xml，审阅程序需要 SAS 源码。',
       next: '先去“规则审阅”核对 SAP 原文，再去“衍生关系”看变量来源。'
     },
     rules: {
@@ -260,7 +295,7 @@ function zhStageGuide(stage) {
       goal: '确定本研究真正采用的规则口径，不能仅凭自动提取的候选文字下结论。',
       inspect: '每条候选看来源文件、页码/段落和原文。只确认已在获批材料中核实且适用于当前研究的规则。',
       done: '关键规则有原文出处并由审阅人员逐条确认。矛盾、缺少依据或无法判断的规则保持未确认。',
-      next: '去“程序解读与比对”查看代码位置和待核线索，再从“衍生关系”选择有依据的映射。'
+      next: zhMainChoices().length?'已登记主程序。核对相关条款后，可直接到“中心验证 → 敏感性分析”。':'去“程序解读与比对”查看代码位置和待核线索，再从“衍生关系”选择有依据的映射。'
     },
     lineage: {
       title: '第 1 步｜核对变量来源',
@@ -284,7 +319,7 @@ function zhStageGuide(stage) {
       next: '下载 SAS 候选后，在获批的中心 SAS 环境审阅和执行，保存环境信息与 Log。'
     },
     validation: {
-      title: '第 4 步｜中心验证与结果处置',
+      title: '中心验证与结果处置',
       goal: '在获批 SAS 环境独立执行复核程序，将结果与申请人结果按确认的口径比较。',
       inspect: '页面上的材料数、规则数和代码提示只说明静态检查情况。真正验证还需要 SAS Log、执行环境、参考结果和差异处置记录。',
       done: '中心完成执行，专家核对规则/样本/分母/数值，差异有证据和处置意见。当前本地 PoC 不执行 SAS，所以不能在页面上标成统计验证通过。',
@@ -365,9 +400,9 @@ function zhReadFile(file) {
   });
 }
 
-async function zhPayload() {
-  const documents = await Promise.all(zhState.files.map(async item=>({...await zhReadFile(item.file),role:item.role})));
-  return {documents,no_clinical_data_attested:true};
+async function zhPayload(files=zhState.files) {
+  const documents = await Promise.all(files.map(async item=>({...await zhReadFile(item.file),role:item.role})));
+  return {documents,no_clinical_data_attested:zhState.attested};
 }
 
 async function zhRequest(url,payload) {
@@ -389,8 +424,9 @@ async function zhRequest(url,payload) {
 
 async function zhAnalyze() {
   const hasDefine = zhState.files.some(item => item.role === 'sdtm_define' || item.role === 'adam_define');
-  if (!hasDefine) {zhState.error='请至少上传 SDTM 或 ADaM define.xml 中的一种，再开始资料解析。';zhRefreshEntry();return;}
+  if (!hasDefine && !zhEstFiles().length) {zhState.error='请上传 SAP、方案或 define.xml 后再解析。';zhRefreshEntry();return;}
   if (!zhState.attested) {zhState.error='请确认材料不含受试者记录或临床结果。';zhRefreshEntry();return;}
+  const revision=++zhState.parseRevision;
   zhState.busy=true;zhState.error='';zhRefreshEntry();
   try {
     const payload = await zhPayload();
@@ -400,11 +436,24 @@ async function zhAnalyze() {
     const previousMappings = priorSnapshot?.mappings || zhState.mappings.map(row=>({...row,materials:zhPriorDefineMaterialNames()}));
     const previousPrograms = priorSnapshot?.programs || (zhState.primary ? [{...zhState.primary,confirmed_rule_ids:[...zhState.confirmedRules]}] : []);
     const previousSensitivity = priorSnapshot?.sensitivity_programs || (zhState.sensitivity ? [{...zhState.sensitivity}] : []);
-    zhState.result=await zhRequest('/api/sdtm/analyze-enhanced',payload);
-    zhState.materialChanges=await zhCheckMaterialChanges(payload,zhState.result,previousMappings,previousPrograms,previousSensitivity);
+    if(revision!==zhState.parseRevision || !zhState.attested) return;
+    const result=await zhRequest('/api/sdtm/analyze-enhanced',payload);
+    if(revision!==zhState.parseRevision || !zhState.attested) return;
+    const changes=await zhCheckMaterialChanges(payload,result,previousMappings,previousPrograms,previousSensitivity);
+    if(revision!==zhState.parseRevision || !zhState.attested) return;
+    zhState.result=result;
+    zhState.estimand=null;
+    zhState.materialChanges=changes;
     zhState.agentReview=null;zhState.agentError='';zhState.agentModelSourceIndexes.clear();zhState.agentUseModel=false;
-    zhState.confirmedRules.clear();zhState.selectedRuleIds.clear();zhState.mappings=[];zhState.primary=null;zhState.sensitivity=null;zhState.studySensitivity=null;zhState.studySensitivityError='';zhState.endpointTrace=null;zhState.endpointTraceError='';zhState.page=0;zhState.query='';zhState.mappingQuery='';zhState.mappingPage=0;
-    toast(`解析完成：${zhState.result.lineage.edges.length} 条明确来源关系，${zhState.result.lineage.unresolved.length} 个待核关系`);
+    zhState.sensitivityUploadedPrimary = null;
+    zhState.sensitivityPrimarySource = '';
+    zhState.sensitivityPrimaryEpoch++;
+    zhState.primary=null;
+    zhResetSensitivityWork();
+    zhState.sensitivityAiRuleIds.clear();
+    zhState.confirmedRules.clear();zhState.selectedRuleIds.clear();zhState.mappings=[];zhState.sensitivity=null;zhState.sensitivityError='';zhState.sensitivityPrimaryReview=null;zhState.sensitivityPrimaryReviewError='';zhState.sensitivityAiResult=null;zhState.sensitivityAiBusy=false;zhState.sensitivityAiError='';zhState.sensitivityAiConsent=false;zhState.sensitivityPatches=[{rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''}];zhState.sensitivityAdjustment={attribute:'',primary_definition:'',sensitivity_definition:'',specification_confirmed:false,primary_reviewed:false};zhState.studySensitivity=null;zhState.studySensitivityError='';zhState.endpointTrace=null;zhState.endpointTraceError='';zhState.page=0;zhState.query='';zhState.mappingQuery='';zhState.mappingPage=0;
+    if(!hasDefine) toast(`已解析 ${zhState.result.rules.length} 条规则候选。点击“核对估计目标”查看原文。`);
+    else toast(`解析完成：${zhState.result.lineage.edges.length} 条明确来源关系，${zhState.result.lineage.unresolved.length} 个待核关系`);
   } catch(error) {zhState.error=error.message;}
   finally {zhState.busy=false;zhRefreshEntry();}
 }
@@ -436,7 +485,15 @@ function zhPersistCurrentSnapshot() {
   const rules=zhState.result.rules.map(rule=>({...rule,confirmed:zhState.confirmedRules.has(rule.id)}));
   const mappings=zhState.mappings.map(row=>({...row,materials:zhPriorDefineMaterialNames()}));
   const programs=zhState.primary?[{...zhState.primary,confirmed_rule_ids:[...zhState.confirmedRules]}]:[];
-  const sensitivityPrograms=zhState.sensitivity?[{...zhState.sensitivity}]:[];
+  // Track program and evidence identifiers for material change review.
+  const sensitivityPrograms=zhState.sensitivityPlan?.programs?.length
+    ? zhState.sensitivityPlan.programs.map(item=>({program_sha256:item.program_sha256,
+        base_program_sha256:item.base_program_sha256,adjustment_rule_id:item.rule_id,
+        primary_rule_id:item.primary_rule_id}))
+    : zhState.studySensitivity
+    ? zhState.studySensitivity.programs.map(item=>({program_sha256:item.program_sha256,
+        base_program_sha256:item.base_program_sha256,adjustment_rule_id:item.rule.id}))
+    : zhState.sensitivity?[{...zhState.sensitivity}]:[];
   try {
     sessionStorage.setItem(zhSnapshotStorageKey(),JSON.stringify({materials,rules,mappings,programs,sensitivity_programs:sensitivityPrograms}));
   } catch (_) {}
@@ -505,7 +562,7 @@ function zhToggleRevalidationItem(materialId, category, itemId, checked) {
 
 function zhExperimentBanner(entry) {
   const stage = entry==='sources'||entry==='lineage'?0:entry==='rules'||entry==='compare'?1:entry==='code'?2:3;
-  const status = [zhState.result?'材料已解析':'等待材料',zhState.result?`${zhState.result.rules.length} 条规则候选`:'等待解析',zhState.primary?.status||'待人工映射',zhState.sensitivity?.status||'待中心验证'];
+  const status = [zhState.result?'材料已解析':'等待材料',zhState.result?`${zhState.result.rules.length} 条规则候选`:'等待解析',zhState.primary?.status||'待人工映射',zhValidationStatus()];
   return `<section class="zh-exp-rail"><div class="zh-rail-heading"><b>本研究 SDTM→ADaM 审评流程</b><span>直接使用智航原有入口逐步处理</span></div><div class="zh-rail-grid">${zhStages.map((step,index)=>`<button class="zh-rail-step ${stage===index?'active':''}" onclick="zhGo('${step.page}')"><span class="zh-rail-number">${index+1}</span><span class="zh-rail-text"><b>${zhEsc(step.title)}</b><small>${zhEsc(status[index])}</small></span>${index<3?'<i>→</i>':''}</button>`).join('')}</div></section>`;
 }
 
@@ -599,7 +656,9 @@ function zhModelConnectionPanel() {
     const taskLabel = {
       rule_extraction:'规则候选提取',
       sas_explanation:'SAS 程序解释',
-      rule_comparison:'规则与程序对照'
+      rule_comparison:'规则与程序对照',
+      sensitivity_candidate:'敏感性分析修改建议',
+      estimand_candidates:'估计目标候选'
     }[item.task_type] || item.task_type;
     const files = (item.selected_files || []).map(file => file.filename).join('、') || '材料名未记录';
     return `<tr><td>${zhEsc(taskLabel)}</td><td>${zhEsc(files)}</td><td>${item.success?zhStatus('ok',`HTTP ${item.provider_status_code||'成功'}`):zhStatus('warn','请求失败')}</td><td>${Number(item.candidate_count||0).toLocaleString()}</td><td>${Number(item.source_quote_match_count||0).toLocaleString()}</td><td><a href="/api/ai/manifest/${encodeURIComponent(item.invocation_id)}" target="_blank" rel="noopener">${zhEsc(item.invocation_id)}</a></td></tr>`;
@@ -895,7 +954,7 @@ function zhSelectUnresolvedLineage(index) {
 }
 
 function zhRulesPanel() {
-  if (!zhState.result) return `${zhExperimentBanner('rules')}<section class="zh-exp-card"><div class="zh-exp-empty">先到“资料与证据”上传至少一种 define.xml 并解析。缺少 SAP 时仍可查看材料定义，但规则核验会待补。</div><button class="btn primary" onclick="zhGo('sources')">打开资料与证据</button></section>`;
+  if (!zhState.result) return `${zhExperimentBanner('rules')}<section class="zh-exp-card"><div class="zh-exp-empty">请先在项目资料上传 SAP 或 define.xml 并解析。缺少 SAP 时仍可查看材料定义，但规则核验会待补。</div><button class="btn primary" onclick="zhGo('sources')">打开资料与证据</button></section>`;
   const rules = zhState.result.rules;
   const risks = zhState.result.applicant_program.risks;
   const dependencies = zhState.result.applicant_program.dependencies;
@@ -912,7 +971,7 @@ function zhRulesPanel() {
   zhRecordCsv('SAP规则候选.csv',['id','name','source','location','text','status'],rules);
   const traceCard = `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>本地流程工具轨迹</h2><p>查看资料解析、风险扫描和规则关联的固定步骤。工具完成不代表规则已经批准。</p></div><span class="zh-exp-status warn">${zhState.confirmedRules.size} 条已人工确认</span></div><div class="zh-exp-trace">${zhState.result.tool_trace.map(item => `<article><b>${item.order}. ${zhEsc(item.tool)}</b><small>${zhEsc(item.status)} · ${zhEsc(item.result)}</small></article>`).join('')}</div></section>`;
   const ruleCard = rules.length
-    ? `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>SAP 规则候选与人工确认</h2><p>先读来源位置和原文，再决定是否适用于本研究。批量操作只作用于你选择的规则。</p></div><button class="btn small" onclick="zhDownloadCsv('SAP规则候选.csv')">下载规则 CSV</button></div><div class="zh-exp-actions"><button class="btn small" onclick="zhSelectCurrentRulePage()">全选当前页</button><button class="btn small" onclick="zhClearRuleSelection()" ${selectedCount ? '' : 'disabled'}>清空选择</button><button class="btn primary" onclick="zhConfirmSelectedRules()" ${selectedCount ? '' : 'disabled'}>将选中规则标记为已核对</button><span class="zh-exp-hint">已选 ${selectedCount} 条。全选只选择当前搜索结果的本页规则，不会自动确认。</span></div>${zhExperimentTable(ruleColumns,rules,'SAP规则候选.csv')}</section>`
+    ? `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>SAP 规则候选与人工确认</h2><p>先读来源位置和原文，再决定是否适用于本研究。批量操作只作用于你选择的规则。</p></div><button class="btn small" onclick="zhDownloadCsv('SAP规则候选.csv')">下载规则 CSV</button></div><div class="zh-exp-actions"><button class="btn small" onclick="zhSelectCurrentRulePage()">全选当前页</button><button class="btn small" onclick="zhClearRuleSelection()" ${selectedCount ? '' : 'disabled'}>清空选择</button><button class="btn primary" onclick="zhConfirmSelectedRules()" ${selectedCount ? '' : 'disabled'}>将选中规则标记为已核对</button><span class="zh-exp-hint">本轮已核对 ${zhState.confirmedRules.size} 条 · 待批量操作 ${selectedCount} 条。全选只选择当前页。</span></div>${zhExperimentTable(ruleColumns,rules,'SAP规则候选.csv')}</section>`
     : `<section class="zh-exp-card"><div class="zh-exp-empty">本轮没有提取到规则候选。请补充经审评筛选的 SAP / 规则材料。</div></section>`;
   const riskCard = `<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>程序风险与外部依赖概况</h2><p>以下是待核查线索，不直接代表程序错误。</p></div></div>${zhRulesSummary(risks,dependencies)}</section>`;
 
@@ -1013,7 +1072,7 @@ function zhComparePanel() {
   const rows=zhState.resultTabs.compare==='risks'?risks:zhState.resultTabs.compare==='dependencies'?program.dependencies:zhState.resultTabs.compare==='rules'?comparisons:program.steps;
   const columns=zhState.resultTabs.compare==='risks'?[{key:'title',label:'提示'},{key:'risk_type',label:'风险类别'},{key:'severity',label:'优先级'},{key:'file',label:'程序'},{key:'line',label:'行号'},{key:'variable',label:'变量'},{key:'code_context',label:'代码片段'},{key:'detail',label:'复核建议'}]
     :zhState.resultTabs.compare==='dependencies'?[{key:'file',label:'程序'},{key:'line',label:'行号'},{key:'reference',label:'宏 / 外部依赖'},{key:'status',label:'状态'}]
-    :zhState.resultTabs.compare==='rules'?[{key:'review_label',label:'静态比对候选'},{key:'rule_id',label:'规则编号'},{key:'rule_source',label:'依据文件'},{key:'rule_text',label:'规则原文候选'},{key:'code_locations',label:'可能相关代码',render:row=>zhEsc((row.code_locations||[]).join('；')||'未定位')},{key:'assessment',label:'判断依据',render:row=>zhEsc(row.assessment?.consistency||row.assessment?.evidence_basis||row.method_note||'需人工核查')}] 
+    :zhState.resultTabs.compare==='rules'?[{key:'review_label',label:'静态比对候选'},{key:'rule_id',label:'规则编号'},{key:'rule_source',label:'依据文件'},{key:'rule_text',label:'规则原文候选'},{key:'code_locations',label:'可能相关代码',render:row=>zhEsc((row.code_locations||[]).join('；')||'未定位')},{key:'assessment',label:'判断依据',render:row=>zhEsc(row.assessment?.consistency||row.assessment?.evidence_basis||row.method_note||'需人工核查')}]
     :[{key:'file',label:'程序'},{key:'kind',label:'步骤'},{key:'line_start',label:'行号',render:row=>`L${row.line_start}–L${row.line_end}`},{key:'reads',label:'读取变量',render:row=>zhEsc((row.reads||[]).join(', '))},{key:'writes',label:'生成变量',render:row=>zhEsc((row.writes||[]).join(', '))},{key:'source',label:'源码',render:row=>`<details><summary>查看源码</summary><pre>${zhEsc(row.source)}</pre></details>`}];
   const filename=zhState.resultTabs.compare==='risks'?'九类风险候选.csv':zhState.resultTabs.compare==='dependencies'?'宏与外部依赖.csv':zhState.resultTabs.compare==='rules'?'SAP三分类比对候选.csv':'申请人程序步骤.csv';
   const comparisonSummary=zhState.result.comparison_summary;
@@ -1029,6 +1088,7 @@ function zhSetRule(ruleId, confirmed) {
     zhState.confirmedRules.add(ruleId);
   } else {
     zhState.confirmedRules.delete(ruleId);
+    zhEstRevoke(ruleId);
     zhState.selectedRuleIds.delete(ruleId);
     zhState.analysisRuleIds.delete(ruleId);
     zhState.mappings.forEach(mapping => {
@@ -1039,8 +1099,9 @@ function zhSetRule(ruleId, confirmed) {
     });
   }
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  zhResetSensitivityWork();
+  for (const id of zhState.sensitivityAiRuleIds) if (!zhState.confirmedRules.has(id)) zhState.sensitivityAiRuleIds.delete(id);
+
   zhPersistCurrentSnapshot();
   zhRefreshEntry();
 }
@@ -1083,8 +1144,9 @@ function zhConfirmSelectedRules() {
   newIds.forEach(id => zhState.confirmedRules.add(id));
   zhState.selectedRuleIds.clear();
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  zhResetSensitivityWork();
+  for (const id of zhState.sensitivityAiRuleIds) if (!zhState.confirmedRules.has(id)) zhState.sensitivityAiRuleIds.delete(id);
+
   zhPersistCurrentSnapshot();
   zhRefreshEntry();
   toast(`已批量确认 ${newIds.length} 条规则`);
@@ -1111,8 +1173,8 @@ function zhAddMapping(edgeIndex) {
   }
   zhState.mappings.push(mapping);
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
+
   zhPersistCurrentSnapshot();
   zhGo('code');
 }
@@ -1124,8 +1186,8 @@ function zhUpdateMapping(index, field, value) {
   else mapping[field] = value;
   mapping.confirmed = false;
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
+
   zhPersistCurrentSnapshot();
   zhRefreshEntry();
 }
@@ -1164,8 +1226,8 @@ function zhConfirmMapping(index, checked) {
   }
   mapping.confirmed = checked;
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
+
   zhPersistCurrentSnapshot();
   zhRefreshEntry();
 }
@@ -1173,8 +1235,8 @@ function zhConfirmMapping(index, checked) {
 function zhRemoveMapping(index) {
   zhState.mappings.splice(index, 1);
   zhState.primary = null;
-  zhState.sensitivity = null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
+
   zhPersistCurrentSnapshot();
   zhRefreshEntry();
 }
@@ -1226,8 +1288,7 @@ function zhSetAnalysisTask(task) {
   zhState.analysisRuleOpenTopics.clear();
   zhState.analysisScopeConfirmed=false;
   zhState.primary=null;
-  zhState.sensitivity=null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
   zhRefreshEntry();
 }
 
@@ -1236,8 +1297,7 @@ function zhSetAnalysisProgramMode(mode) {
   zhState.analysisProgramMode=mode;
   zhState.error='';
   zhState.primary=null;
-  zhState.sensitivity=null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
   zhRefreshEntry();
 }
 
@@ -1245,8 +1305,7 @@ function zhSetAnalysisDataset(field,value) {
   zhState.analysisMapping[field]=value;
   zhState.error='';
   zhState.primary=null;
-  zhState.sensitivity=null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
   zhRefreshEntry();
 }
 
@@ -1254,8 +1313,7 @@ function zhSetAnalysisField(field,value) {
   zhState.analysisMapping[field]=value;
   zhState.error='';
   zhState.primary=null;
-  zhState.sensitivity=null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
   zhRefreshEntry();
 }
 
@@ -1305,8 +1363,7 @@ function zhToggleAnalysisRule(ruleId,checked) {
   else zhState.analysisRuleIds.delete(ruleId);
   zhState.error='';
   zhState.primary=null;
-  zhState.sensitivity=null;
-  zhInvalidateSyntheticResult();
+  if (!zhState.sensitivityPrimarySource) zhResetSensitivityWork();
   zhRefreshEntry();
 }
 
@@ -1436,7 +1493,7 @@ function zhAnalysisConfigPanel(targetVariables) {
     : (!zhState.analysisMapping.dataset
       ? '<div class="zh-analysis-mode-note">请先在“分析 ADaM 数据集”下拉框中明确选择 ADSL。上方字段候选暂按 ADSL 展示，未明确选择数据集前不能生成程序。</div>'
       : '');
-  return `<section class="zh-exp-card zh-analysis-config"><div class="zh-exp-card-head"><div><h3>分析任务与 ADaM 字段映射</h3><p>选择要复核的统计任务，并将 SAP 规定对应到已有 ADaM 字段。</p></div></div>${programModeSelect}<label class="zh-analysis-task-select">分析任务<select onchange="zhSetAnalysisTask(this.value)">${Object.entries(zhAnalysisTaskLabels).map(([value,label])=>`<option value="${value}" ${task===value?'selected':''}>${zhEsc(label)}</option>`).join('')}</select></label><p class="zh-exp-hint">下拉框列出当前所选 ADaM 数据集中的变量，因此变量全集可能相同；“建议候选”只按变量名和标签提示，不代表 SAP 已确认。分析集原因字段和年龄分组字段不会作为分析集标志或连续年龄建议。</p>${datasetSelectionHint}${fields}${task==='baseline'?'<div class="zh-exp-hint">本演示先使用 FASFL=Y，生成 ADSL 年龄和性别的描述候选。SAP 要求人口学汇总基于 FAS 和 SS。若两个人群不一致，需分别复核 FASFL 和 SAFFL；只有确认 SAP 规定的“一致”条件成立，才可不重复输出 SS。当前模板每次仅处理一个分析集，只覆盖年龄和性别，不覆盖完整人口学表。</div>':''}<div class="zh-analysis-rules"><div class="zh-analysis-rules-head"><div><b>本次分析要采用的规则</b><small>先在“规则审阅”查看来源和原文并标记“已核对”，再在这里选择本次任务采用的规则。</small></div><span id="zh-analysis-rule-search-count">${normalizedRuleQuery?`显示 ${visibleRuleCount} 条候选`:`本任务主题共 ${visibleRuleCount} 条已确认候选`}</span></div><input class="zh-analysis-rule-search" type="search" value="${zhEsc(zhState.analysisRuleQuery)}" placeholder="搜索规则编号、文件名或原文" oninput="zhState.analysisRuleQuery=this.value;zhFilterAnalysisRules(this.value)"><div class="zh-analysis-rule-groups">${topicGroups}</div><div id="zh-analysis-rule-no-match" class="zh-analysis-rule-missing" ${!normalizedRuleQuery||visibleRuleCount?'hidden':''}>没有匹配的已确认规则。可以缩短关键词，或检查该主题是否已在“规则审阅”确认。</div>${missingTopics.length?`<div class="zh-analysis-rule-warning">尚缺少本任务需要的主题：${missingTopics.map(zhEsc).join('、')}。只勾选原文支持且适用于本研究。</div>`:'<div class="zh-analysis-rule-ready">已覆盖当前任务所需主题。请再次确认所选规则符合本次分析口径。</div>'}</div>${scopeRequired?`<label class="zh-exp-attest"><input type="checkbox" ${zhState.analysisScopeConfirmed?'checked':''} onchange="zhState.analysisScopeConfirmed=this.checked;zhState.primary=null;zhState.sensitivity=null;zhInvalidateSyntheticResult();zhRefreshEntry()"><span>我确认源记录已按 SAP 的目标参数/访视筛选，并且每位受试者符合本任务所需记录粒度。</span></label>`:''}<div class="zh-exp-notice">TEAE 模板从安全人群数据集独立计算 N，并区分事件人数 n、事件数 e 和百分比。连续、二分类和 KM 仅提供有限分析候选，模型、缺失处理、分层、CI 等仍需按 SAP 核对。</div></section>`;
+  return `<section class="zh-exp-card zh-analysis-config"><div class="zh-exp-card-head"><div><h3>分析任务与 ADaM 字段映射</h3><p>选择要复核的统计任务，并将 SAP 规定对应到已有 ADaM 字段。</p></div></div>${programModeSelect}<label class="zh-analysis-task-select">分析任务<select onchange="zhSetAnalysisTask(this.value)">${Object.entries(zhAnalysisTaskLabels).map(([value,label])=>`<option value="${value}" ${task===value?'selected':''}>${zhEsc(label)}</option>`).join('')}</select></label><p class="zh-exp-hint">下拉框列出当前所选 ADaM 数据集中的变量，因此变量全集可能相同；“建议候选”只按变量名和标签提示，不代表 SAP 已确认。分析集原因字段和年龄分组字段不会作为分析集标志或连续年龄建议。</p>${datasetSelectionHint}${fields}${task==='baseline'?'<div class="zh-exp-hint">本演示先使用 FASFL=Y，生成 ADSL 年龄和性别的描述候选。SAP 要求人口学汇总基于 FAS 和 SS。若两个人群不一致，需分别复核 FASFL 和 SAFFL；只有确认 SAP 规定的“一致”条件成立，才可不重复输出 SS。当前模板每次仅处理一个分析集，只覆盖年龄和性别，不覆盖完整人口学表。</div>':''}<div class="zh-analysis-rules"><div class="zh-analysis-rules-head"><div><b>本次分析要采用的规则</b><small>先在“规则审阅”查看来源和原文并标记“已核对”，再在这里选择本次任务采用的规则。</small></div><span id="zh-analysis-rule-search-count">${normalizedRuleQuery?`显示 ${visibleRuleCount} 条候选`:`本任务主题共 ${visibleRuleCount} 条已确认候选`}</span></div><input class="zh-analysis-rule-search" type="search" value="${zhEsc(zhState.analysisRuleQuery)}" placeholder="搜索规则编号、文件名或原文" oninput="zhState.analysisRuleQuery=this.value;zhFilterAnalysisRules(this.value)"><div class="zh-analysis-rule-groups">${topicGroups}</div><div id="zh-analysis-rule-no-match" class="zh-analysis-rule-missing" ${!normalizedRuleQuery||visibleRuleCount?'hidden':''}>没有匹配的已确认规则。可以缩短关键词，或检查该主题是否已在“规则审阅”确认。</div>${missingTopics.length?`<div class="zh-analysis-rule-warning">尚缺少本任务需要的主题：${missingTopics.map(zhEsc).join('、')}。只勾选原文支持且适用于本研究。</div>`:'<div class="zh-analysis-rule-ready">已覆盖当前任务所需主题。请再次确认所选规则符合本次分析口径。</div>'}</div>${scopeRequired?`<label class="zh-exp-attest"><input type="checkbox" ${zhState.analysisScopeConfirmed?'checked':''} onchange="zhState.analysisScopeConfirmed=this.checked;zhState.primary=null;zhState.sensitivity=null;zhRefreshEntry()"><span>我确认源记录已按 SAP 的目标参数/访视筛选，并且每位受试者符合本任务所需记录粒度。</span></label>`:''}<div class="zh-exp-notice">TEAE 模板从安全人群数据集独立计算 N，并区分事件人数 n、事件数 e 和百分比。连续、二分类和 KM 仅提供有限分析候选，模型、缺失处理、分层、CI 等仍需按 SAP 核对。</div></section>`;
 }
 
 async function zhGeneratePrimary() {
@@ -1472,7 +1529,7 @@ async function zhGeneratePrimary() {
   }
   zhState.busy = true;
   zhState.error = '';
-  zhInvalidateSyntheticResult();
+
   zhRefreshEntry();
   try {
     const documents = await zhPayload();
@@ -1488,7 +1545,15 @@ async function zhGeneratePrimary() {
       analysis_mapping: zhState.analysisMapping,
       analysis_scope_confirmed: zhState.analysisScopeConfirmed
     });
-    zhState.sensitivity = null;
+    zhState.sensitivityPrimaryEpoch++;
+    zhState.sensitivityPrimarySource = '';
+    zhState.sensitivityUploadedPrimary = null;
+    zhResetSensitivityWork();
+    zhState.studySensitivity = null;
+    zhState.studySensitivityError = '';
+    zhState.sensitivityReadiness = null;
+    zhState.sensitivityReadinessError = '';
+    await zhInspectSensitivityPrimary();
     zhPersistCurrentSnapshot();
     toast('SAS 候选程序已生成，尚未执行或验证');
   } catch (error) {
@@ -1499,225 +1564,365 @@ async function zhGeneratePrimary() {
   }
 }
 
+function zhSensitivityPrimary() {
+  return zhState.sensitivityPrimarySource ? zhState.sensitivityUploadedPrimary : zhState.primary;
+}
+
+function zhClearSensitivityAi() {
+  zhState.sensitivityAiEpoch++;
+  zhState.sensitivityAiResult = null;
+  zhState.sensitivityAiError = '';
+  zhState.sensitivityAiBusy = false;
+  zhState.sensitivityAiConsent = false;
+}
+
+function zhResetSensitivityWork() {
+  zhClearSensitivityAi();
+  zhState.sensitivityPlan = null;
+  zhState.sensitivityMethod = 'generic';
+  zhState.sensitivityReadinessEpoch++;
+  zhState.sensitivityReadiness = null;
+  zhState.sensitivityReadinessError = '';
+  zhState.sensitivityReadinessLoading = false;
+  zhResetStudyForm();
+  zhState.sensitivityPatches = [{rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''}];
+  zhState.sensitivityAdjustment = {attribute:'',primary_definition:'',sensitivity_definition:'',specification_confirmed:false,primary_reviewed:false};
+  zhState.sensitivity = null;
+  zhState.sensitivityError = '';
+  zhState.sensitivityReviewSnapshot = null;
+  zhState.sensitivityPrimaryReview = null;
+  zhState.sensitivityPrimaryReviewError = '';
+  const current = zhSensitivityPrimary();
+  if (current?.review) {
+    zhState.sensitivityReviewSnapshot = current;
+    zhState.sensitivityPrimaryReview = current.review;
+  }
+}
+
+async function zhChooseSensitivityPrimary(value) {
+  const epoch = ++zhState.sensitivityPrimaryEpoch;
+  zhState.sensitivityPrimarySource = value;
+  zhState.sensitivityUploadedPrimary = null;
+  zhResetSensitivityWork();
+  const item = value ? zhState.files[Number(value) - 1] : null;
+  if (value && item?.role !== 'main_analysis_sas') return;
+  zhRefreshEntry();
+  if (!item) return;
+  try {
+    const upload = await zhReadFile(item.file);
+    if (epoch !== zhState.sensitivityPrimaryEpoch) return;
+    const snapshot = await zhRequest('/api/sdtm/snapshot-primary-material', {
+      no_clinical_data_attested: zhState.attested,
+      documents: [{...upload, role:item.role}]
+    });
+    if (epoch !== zhState.sensitivityPrimaryEpoch) return;
+    zhState.sensitivityUploadedPrimary = snapshot;
+    zhState.sensitivityReviewSnapshot = snapshot;
+    zhState.sensitivityPrimaryReview = snapshot.review;
+    zhState.sensitivityPrimaryReviewError = '';
+  } catch (error) {
+    if (epoch === zhState.sensitivityPrimaryEpoch) zhState.sensitivityPrimaryReviewError = error.message;
+  } finally {
+    if (epoch === zhState.sensitivityPrimaryEpoch) zhRefreshEntry();
+  }
+}
+
 async function zhTrySensitivity() {
-  const ruleId = prompt('输入已确认的敏感性分析规则编号');
-  if (!ruleId) return;
-  const rule = zhState.result?.rules.find(item => item.id === ruleId && zhState.confirmedRules.has(item.id));
-  if (!rule) {
-    zhState.error = '该规则不在本轮已确认规则中。';
+  const primary = zhSensitivityPrimary();
+  if (!primary?.program || !primary?.snapshot_id || !primary?.program_sha256) {
+    zhState.sensitivityError = '请在上方选择已登记的主要结果分析 SAS，或先在“程序复核”生成主程序快照。';
+    zhRefreshEntry(); return;
+  }
+  const adjustment = {
+    attribute: document.getElementById('zh-sens-attribute')?.value?.trim() || '',
+    primary_definition: document.getElementById('zh-sens-primary-definition')?.value?.trim() || '',
+    sensitivity_definition: document.getElementById('zh-sens-adjusted-definition')?.value?.trim() || '',
+    specification_confirmed: Boolean(document.getElementById('zh-sens-spec-confirmed')?.checked)
+  };
+  const patchRows = [...document.querySelectorAll('[data-sensitivity-patch]')].map(row => ({
+    rule_id: row.querySelector('[data-patch-rule]')?.value || '',
+    evidence_quote: row.querySelector('[data-patch-quote]')?.value?.trim() || '',
+    affected_step: row.querySelector('[data-patch-step]')?.value?.trim() || '',
+    rationale: row.querySelector('[data-patch-reason]')?.value?.trim() || '',
+    before: row.querySelector('[data-patch-before]')?.value || '',
+    after: row.querySelector('[data-patch-after]')?.value || ''
+  })).filter(row=>Object.values(row).some(value=>value.trim()));
+  const reviewed = Boolean(document.getElementById('zh-sens-primary-reviewed')?.checked);
+  if (!adjustment.attribute || !adjustment.primary_definition || !adjustment.sensitivity_definition || !adjustment.specification_confirmed) {
+    zhState.sensitivityError = '请完整填写并确认估计目标属性、原口径和调整口径，内容须来自本研究获批材料。';
+    zhRefreshEntry(); return;
+  }
+  if (!reviewed) {zhState.sensitivityError='请确认主要结果程序版本和适用研究均已人工核对。';zhRefreshEntry();return;}
+  if (zhState.sensitivityReviewSnapshot!==primary || zhState.sensitivityPrimaryReview?.blockers?.length || (primary.structural_issues||[]).length) {zhState.sensitivityError='主要结果程序仍有未完成的结构项，请回到“程序复核”补齐后再生成。';zhRefreshEntry();return;}
+  if (!patchRows.length || patchRows.some(item => !item.rule_id || !item.evidence_quote || !item.affected_step || !item.rationale || !item.before.trim() || !item.after.trim())) {
+    zhState.sensitivityError='至少补齐一项代码改动，包括已确认依据、原文引文、影响步骤、变更原因、主程序原代码和调整后代码。';
+    zhRefreshEntry(); return;
+  }
+  const ruleFingerprint = JSON.stringify([...zhState.confirmedRules]);
+  const generationInputs = JSON.stringify([zhState.sensitivityAdjustment, zhState.sensitivityPatches]);
+  const isCurrent = () => zhState.sensitivityMethod==='manual' && zhSensitivityPrimary() === primary && ruleFingerprint === JSON.stringify([...zhState.confirmedRules]) && generationInputs === JSON.stringify([zhState.sensitivityAdjustment, zhState.sensitivityPatches]);
+  zhState.sensitivityBusy = true; zhState.sensitivityError = ''; zhState.sensitivity = null; zhRefreshEntry();
+  try {
+    const documents = await zhSensitivityPayload();
+    const candidate = await zhRequest('/api/sdtm/generate-sensitivity-candidate', {
+      ...documents, confirmed_rule_ids: [...zhState.confirmedRules], primary_program_reviewed: reviewed,
+      primary_program: {text: primary.program, snapshot_id: primary.snapshot_id, sha256: primary.program_sha256, structural_issues:primary.structural_issues||[]},
+      adjustment, patches: patchRows
+    });
+    if (!isCurrent()) return;
+    zhState.sensitivity = candidate;
+    zhPersistCurrentSnapshot();
+    toast('敏感性 SAS 候选已生成，附有代码差异；尚未运行或验证');
+  } catch (error) {
+    if (isCurrent()) zhState.sensitivityError = error.message;
+  } finally {
+    zhState.sensitivityBusy = false;
     zhRefreshEntry();
+  }
+}
+
+/* Ask the configured model for an evidence-bound proposal.  This helper only
+   fills the review queue.  It never marks a rule as confirmed and never sends
+   the returned SAS to an execution environment. */
+async function zhSuggestSensitivityWithAI() {
+  if (zhState.sensitivityAiBusy) return;
+  const primary = zhSensitivityPrimary();
+  if (!primary?.program || !primary?.snapshot_id || !primary?.program_sha256) {
+    zhState.sensitivityAiError = '请在上方选择已登记的主要结果分析 SAS，或先在“程序复核”生成主程序快照。';
+    zhRefreshEntry(); return;
+  }
+  if (!zhState.confirmedRules.size) {
+    zhState.sensitivityAiError = '请先在“规则审阅”确认至少一条适用于本研究的规则。';
+    zhRefreshEntry(); return;
+  }
+  const confirmedRuleIds = [...zhState.sensitivityAiRuleIds].filter(id => zhState.confirmedRules.has(id));
+  if (!confirmedRuleIds.length) {
+    zhState.sensitivityAiError = '请在“本次发送的规则”中选择适用于该调整的已核对条款。';
+    zhRefreshEntry(); return;
+  }
+  const reviewed = Boolean(document.getElementById('zh-sens-primary-reviewed')?.checked);
+  if (!reviewed) {
+    zhState.sensitivityAiError = '请先人工核实主程序来源、用途与适用范围，再请求模型提出建议。';
+    zhRefreshEntry(); return;
+  }
+  if (!zhState.sensitivityAiConsent) {
+    zhState.sensitivityAiError = '请先确认已获准向模型服务发送本次分析所需的材料。';
+    zhRefreshEntry(); return;
+  }
+  const adjustment = {
+    attribute: document.getElementById('zh-sens-attribute')?.value?.trim() || '',
+    primary_definition: document.getElementById('zh-sens-primary-definition')?.value?.trim() || '',
+    sensitivity_definition: document.getElementById('zh-sens-adjusted-definition')?.value?.trim() || '',
+    specification_confirmed: Boolean(document.getElementById('zh-sens-spec-confirmed')?.checked)
+  };
+  if (!adjustment.attribute || !adjustment.primary_definition || !adjustment.sensitivity_definition || !adjustment.specification_confirmed) {
+    zhState.sensitivityAiError = '请填写调整属性和两种分析口径，并核对其 SAP 依据。';
+    zhRefreshEntry(); return;
+  }
+  if (zhState.sensitivityReviewSnapshot!==primary || (primary.structural_issues || []).length || zhState.sensitivityPrimaryReview?.blockers?.length) {
+    zhState.sensitivityAiError = '请先在“程序复核”处理主程序中的结构缺项和占位项。';
+    zhRefreshEntry(); return;
+  }
+  const epoch = ++zhState.sensitivityAiEpoch;
+  const isCurrent = () => zhSensitivityPrimary() === primary && epoch === zhState.sensitivityAiEpoch;
+  zhState.sensitivityAiBusy = true;
+  zhState.sensitivityAiError = '';
+  zhState.sensitivityAiResult = null;
+  zhRefreshEntry();
+  try {
+    const documents = await zhSensitivityPayload();
+    if (!isCurrent()) return;
+    const result = await zhRequest('/api/sdtm/sensitivity-ai-suggest', {
+      ...documents,
+      confirmed_rule_ids: confirmedRuleIds,
+      primary_program_reviewed: reviewed,
+      primary_program: {
+        text: primary.program,
+        snapshot_id: primary.snapshot_id,
+        sha256: primary.program_sha256,
+        structural_issues: primary.structural_issues || []
+      },
+      adjustment,
+      model_use_confirmed: true
+    });
+    if (!isCurrent()) return;
+    zhState.sensitivityAiResult = {...result, primary, adjustment: JSON.stringify(zhState.sensitivityAdjustment)};
+    const count = (result.suggestions || result.patches || []).length;
+    toast(`模型已提出 ${count} 条敏感性分析候选建议，请逐条人工核对`);
+  } catch (error) {
+    if (isCurrent()) zhState.sensitivityAiError = error.message;
+  } finally {
+    if (isCurrent()) {zhState.sensitivityAiBusy = false;zhRefreshEntry();} else if (epoch === zhState.sensitivityAiEpoch) zhClearSensitivityAi();
+  }
+}
+
+function zhToggleSensitivityAiRule(ruleId, checked) {
+  if (checked && zhState.confirmedRules.has(ruleId)) zhState.sensitivityAiRuleIds.add(ruleId);
+  else zhState.sensitivityAiRuleIds.delete(ruleId);
+  zhClearSensitivityAi();
+  zhDropStaleSensitivityPatches();
+  zhRefreshEntry();
+}
+
+function zhApplySensitivityAiSuggestion(index) {
+  const result = zhState.sensitivityAiResult || {};
+  if (result.primary !== zhSensitivityPrimary() || result.adjustment !== JSON.stringify(zhState.sensitivityAdjustment)) return;
+  const suggestions = result.suggestions || result.patches || [];
+  const suggestion = suggestions[index];
+  if (!suggestion) return;
+  const patch = {
+    rule_id: String(suggestion.rule_id || suggestion.ruleId || ''),
+    evidence_quote: String(suggestion.evidence_quote || suggestion.evidence || ''),
+    affected_step: String(suggestion.affected_step || suggestion.step || ''),
+    rationale: String(suggestion.rationale || suggestion.question || ''),
+    before: String(suggestion.before || suggestion.original_code || ''),
+    after: String(suggestion.after || suggestion.replacement_code || ''),
+    fromModel: true
+  };
+  if (zhState.sensitivityPatches.some(item => item.before === patch.before && item.after === patch.after)) {
+    toast('这项建议已在人工复核区。');
     return;
   }
-  const targetVariable = prompt('输入主要结果程序中的目标变量名');
-  const adjustmentEvidenceQuote = prompt('粘贴 SAP / 规则材料中的调整依据原文');
-  const adjustedExpression = prompt('输入调整后的表达式');
-  const changeReason = prompt('说明调整原因');
-  if (![targetVariable, adjustmentEvidenceQuote, adjustedExpression, changeReason].every(Boolean)) return;
-  zhState.busy = true;
-  zhState.error = '';
+  const emptyIndex = zhState.sensitivityPatches.findIndex(item =>
+    !item.rule_id && !item.evidence_quote && !item.affected_step && !item.before && !item.after
+  );
+  if (emptyIndex >= 0) zhState.sensitivityPatches[emptyIndex] = patch;
+  else if (zhState.sensitivityPatches.length < 20) zhState.sensitivityPatches.push(patch);
+  else {
+    zhState.sensitivityAiError = '已达到 20 项代码改动上限，请先整理现有改动。';
+    zhRefreshEntry(); return;
+  }
+  if (suggestion.attribute && !zhState.sensitivityAdjustment.attribute) zhState.sensitivityAdjustment.attribute = String(suggestion.attribute);
+  if (suggestion.primary_definition && !zhState.sensitivityAdjustment.primary_definition) zhState.sensitivityAdjustment.primary_definition = String(suggestion.primary_definition);
+  if (suggestion.sensitivity_definition && !zhState.sensitivityAdjustment.sensitivity_definition) zhState.sensitivityAdjustment.sensitivity_definition = String(suggestion.sensitivity_definition);
+  zhState.sensitivityAiError = patch.after ? '' : '已填入建议，但模型没有提供完整的调整后代码，请人工补齐。';
   zhRefreshEntry();
+}
+
+async function zhInspectSensitivityPrimary() {
+  const primary = zhSensitivityPrimary();
+  if (!primary?.program || zhState.sensitivityReviewInFlight === primary) return;
+  if (primary.review) {
+    zhState.sensitivityReviewSnapshot = primary;
+    zhState.sensitivityPrimaryReview = primary.review;
+    return;
+  }
+  zhState.sensitivityReviewInFlight = primary;
   try {
-    const documents = await zhPayload();
-    zhState.sensitivity = await zhRequest('/api/sdtm/sensitivity', {
-      ...documents,
-      confirmed_rule_ids: [...zhState.confirmedRules],
-      analysis_task: zhState.analysisTask,
-      analysis_rule_ids: [...zhState.analysisRuleIds],
-      analysis_mapping: zhState.analysisMapping,
-      analysis_scope_confirmed: zhState.analysisScopeConfirmed,
-      mappings: zhState.mappings.filter(row => row.confirmed).map(row => ({
-        source_dataset: row.source_dataset,
-        source_variable: row.source_variable,
-        target_dataset: row.target_dataset,
-        target_variable: row.target_variable,
-        expression: row.expression,
-        rule_ids: row.rule_ids
-      })),
-      base_program_sha256: zhState.primary?.program_sha256,
-      analysis_task: zhState.analysisTask,
-      analysis_rule_ids: [...zhState.analysisRuleIds],
-      analysis_mapping: zhState.analysisMapping,
-      analysis_scope_confirmed: zhState.analysisScopeConfirmed,
-      adjustment_rule_id: ruleId,
-      adjustment_evidence_quote: adjustmentEvidenceQuote,
-      target_variable: targetVariable,
-      adjusted_expression: adjustedExpression,
-      change_reason: changeReason
+    const result = await zhRequest('/api/sdtm/inspect-primary-program', {
+      no_clinical_data_attested: true,
+      primary_program: {text: primary.program, snapshot_id: primary.snapshot_id, sha256: primary.program_sha256}
     });
-    toast('敏感性程序候选已生成，尚未执行或验证');
+    if (zhSensitivityPrimary() !== primary) return;
+    zhState.sensitivityReviewSnapshot = primary;
+    zhState.sensitivityPrimaryReview = result;
+    zhState.sensitivityPrimaryReviewError = '';
   } catch (error) {
-    zhState.error = error.message;
+    if (zhSensitivityPrimary() !== primary) return;
+    zhState.sensitivityReviewSnapshot = primary;
+    zhState.sensitivityPrimaryReview = null;
+    zhState.sensitivityPrimaryReviewError = error.message;
   } finally {
-    zhState.busy = false;
-    zhRefreshEntry();
+    if (zhState.sensitivityReviewInFlight === primary) zhState.sensitivityReviewInFlight = null;
+    if (zhSensitivityPrimary() === primary) zhRefreshEntry();
   }
 }
 
-async function zhLoadSensitivityReadiness() {
-  if (!zhState.result || zhState.sensitivityReadinessLoading || zhState.sensitivityReadiness) return;
-  zhState.sensitivityReadinessLoading = true;
-  zhState.sensitivityReadinessError = '';
-  zhRefreshEntry();
-  try {
-    const payload = await zhPayload();
-    zhState.sensitivityReadiness = await zhRequest('/api/sdtm/sensitivity-readiness', payload);
-  } catch (error) {
-    zhState.sensitivityReadinessError = error.message;
-  } finally {
-    zhState.sensitivityReadinessLoading = false;
-    zhRefreshEntry();
-  }
+function zhUpdateSensitivityPatch(index,key,value) {
+  if (!zhState.sensitivityPatches[index]) return;
+  zhClearGenericOutput();
+  zhState.sensitivityPatches[index][key]=value;
 }
 
-function zhSensitivityReadinessView() {
-  const readiness = zhState.sensitivityReadiness;
-  if (zhState.sensitivityReadinessLoading) {
-    return '<div class="zh-exp-empty">正在检查本轮 SAP、ADaM 定义、主要结果程序和表壳材料…</div>';
-  }
-  if (zhState.sensitivityReadinessError) {
-    return `<div class="zh-exp-error">敏感性分析准备检查失败：${zhEsc(zhState.sensitivityReadinessError)}</div><button class="btn small" onclick="zhState.sensitivityReadiness=null;zhState.sensitivityReadinessError='';zhLoadSensitivityReadiness()">重新检查前置材料</button>`;
-  }
-  if (!readiness) {
-    return '<div class="zh-exp-empty">尚未检查本轮敏感性分析前置材料。</div>';
-  }
-  const checkRows = readiness.checks.map(check => `<article><b>${zhEsc(check.title)}</b><span>${zhEsc(check.detail)}</span>${zhStatus(check.ready?'ok':'warn',check.ready?'材料已找到，仍需人工确认':'未满足 / 待补')}</article>`).join('');
-  const variants = (readiness.sensitivity_variants||[]).map((variant,index) => `<li><b>方案 ${index+1}：</b>${zhEsc(variant.assessment)}，${zhEsc(variant.population)}。输出 ${zhEsc(variant.outputs)}。</li>`).join('');
-  return `<div class="zh-exp-check-grid">${checkRows}</div>${variants?`<h3>SAP 条款识别出的三项方案（仍需审评员确认）</h3><ol class="zh-exp-checklist">${variants}</ol>`:''}<div class="zh-exp-notice"><b>${zhEsc(readiness.program_generator_status||'')}</b><br>${zhEsc(readiness.note)} 表格壳不是程序生成的必需材料，但缺少表壳时不能确认最终展示格式。</div><button class="btn small" onclick="zhState.sensitivityReadiness=null;zhState.sensitivityReadinessError='';zhLoadSensitivityReadiness()">重新检查前置材料</button>`;
-}
-
-function zhStudySensitivityRuleCandidates() {
-  return (zhState.result?.rules||[]).filter(rule => rule.name==='敏感性分析' && zhState.confirmedRules.has(rule.id));
-}
-
-function zhSetStudySensitivityRule(ruleId) {
-  zhState.studySensitivityRuleId=ruleId;
+function zhSelectSensitivityPatchRule(index,ruleId) {
+  const patch=zhState.sensitivityPatches[index]; if(!patch)return;
+  zhClearGenericOutput();
+  patch.rule_id=ruleId;
   const rule=(zhState.result?.rules||[]).find(item=>item.id===ruleId);
-  zhState.studySensitivityQuote=rule?.text||'';
+  patch.evidence_quote=rule?.text||'';
+  const quote=document.querySelector(`[data-sensitivity-patch="${index}"] [data-patch-quote]`);
+  if(quote) quote.value=patch.evidence_quote;
+}
+
+function zhSelectSensitivityStep(index,stepId) {
+  const patch=zhState.sensitivityPatches[index];
+  const step=zhState.sensitivityPrimaryReview?.steps?.find(item=>String(item.id)===String(stepId));
+  if(!patch||!step)return;
+  zhClearGenericOutput();
+  patch.affected_step=`${step.kind}，主程序第 ${step.line_start}–${step.line_end} 行`;
+  patch.before=step.source||'';
+  const row=document.querySelector(`[data-sensitivity-patch="${index}"]`);
+  if(row){row.querySelector('[data-patch-step]').value=patch.affected_step;row.querySelector('[data-patch-before]').value=patch.before;}
+}
+
+function zhClearGenericOutput() {
+  zhState.sensitivity = null;
+  zhSyncValidationStatus();
+  const output = document.querySelector('.zh-sens-result');
+  if (output) output.hidden = true;
+}
+
+function zhDropStaleSensitivityPatches() {
+  zhClearGenericOutput();
+  zhState.sensitivityPatches.forEach((patch,index)=>{
+    if (!patch.fromModel) return;
+    zhState.sensitivityPatches[index]={rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''};
+    document.querySelector(`[data-sensitivity-patch="${index}"]`)?.querySelectorAll('input,select,textarea').forEach(field=>{field.value='';});
+  });
+}
+
+function zhUpdateSensitivityAdjustment(key,value) {
+  zhState.sensitivityAdjustment[key]=value;
+  zhDropStaleSensitivityPatches();
+  // Invalidate model state without rerendering a textarea while the user types.
+  zhClearSensitivityAi();
+  const panel = document.querySelector('.zh-sensitivity-ai');
+  panel?.querySelectorAll('[data-sensitivity-ai-output]').forEach(item => {item.hidden=true;});
+  const consent = panel?.querySelector('[data-sensitivity-ai-consent]');
+  if (consent) consent.checked=false;
+  const button = panel?.querySelector('[data-sensitivity-ai-button]');
+  if (button) {button.disabled=false;button.textContent='调用大模型提出建议';}
+}
+
+function zhAddSensitivityPatch() {
+  zhClearGenericOutput();
+  if(zhState.sensitivityPatches.length>=20){zhState.sensitivityError='最多添加 20 项代码改动。';zhRefreshEntry();return;}
+  zhState.sensitivityPatches.push({rule_id:'',evidence_quote:'',affected_step:'',rationale:'',before:'',after:''});
   zhRefreshEntry();
 }
 
-function zhSetStudySensitivityVariantRule(variantId,ruleId) {
-  zhState.studySensitivityRules[variantId]=ruleId;
-  const rule=(zhState.result?.rules||[]).find(item=>item.id===ruleId);
-  zhState.studySensitivityQuotes[variantId]=rule?.text||'';
-  zhRefreshEntry();
+function zhRemoveSensitivityPatch(index) {
+  zhClearGenericOutput();
+  if(zhState.sensitivityPatches.length<=1){zhState.sensitivityError='至少保留一项代码改动。';zhRefreshEntry();return;}
+  zhState.sensitivityPatches.splice(index,1); zhRefreshEntry();
 }
 
-async function zhRawFileSha256(file) {
-  if (!window.crypto?.subtle) throw new Error('当前浏览器不支持文件指纹计算，请使用最新版 Chrome 或 Safari。');
-  const digest=await crypto.subtle.digest('SHA-256',await file.arrayBuffer());
-  return [...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
-}
-
-async function zhGenerateStudySensitivity() {
-  const variantIds=['lugano_fas','cheson_ircev','lugano_ircev'];
-  const variantRuleIds={},variantEvidenceQuotes={};
-  for (const id of variantIds) {
-    variantRuleIds[id]=document.getElementById(`zh-study-sens-rule-${id}`)?.value||zhState.studySensitivityRules[id]||'';
-    variantEvidenceQuotes[id]=document.getElementById(`zh-study-sens-quote-${id}`)?.value?.trim()||zhState.studySensitivityQuotes[id]||'';
-    if (!variantRuleIds[id]||!variantEvidenceQuotes[id]) {
-      zhState.studySensitivityError=`方案 ${id} 缺少已确认规则或 SAP 原文引文。`;
-      zhRefreshEntry();return;
-    }
-  }
-  const mainProgram=zhState.files.filter(item=>item.role==='main_analysis_sas');
-  const cohortValue=document.getElementById('zh-study-sens-cohort')?.value?.trim()||'';
-  if (mainProgram.length!==1) {zhState.studySensitivityError='请在“主要结果分析 SAS”材料栏恰好保留一份主分析程序。';zhRefreshEntry();return;}
-  if (variantIds.some(id=>!zhState.confirmedRules.has(variantRuleIds[id]))) {zhState.studySensitivityError='三项方案都必须关联规则审阅中已确认的敏感性分析规则。';zhRefreshEntry();return;}
-  if (!cohortValue) {zhState.studySensitivityError='请填写并确认 ADSL.COHORT 中对应 Cohort 1 的实际取值。';zhRefreshEntry();return;}
-  const checked=id=>Boolean(document.getElementById(id)?.checked);
-  const primaryReviewed=checked('zh-study-sens-primary-confirm');
-  const common={
-    study_id:document.getElementById('zh-study-sens-study')?.value?.trim()||'',
-    subject_variable:'USUBJID',cohort_variable:'COHORT',population_flag_value:'Y',
-    assessor_variable:'RSEVAL',assessor_value:document.getElementById('zh-study-sens-assessor')?.value?.trim()||'',
-    assessor_id_variable:'RSEVALID',assessor_id_value:document.getElementById('zh-study-sens-assessor-id')?.value?.trim()||'',
-    response_yes_value:document.getElementById('zh-study-sens-response')?.value?.trim()||'',
-    derived_type_variable:'DTYPE',derived_type_value:document.getElementById('zh-study-sens-derived')?.value?.trim()||'',
-    cohort_value:cohortValue,
-    sap_confirmed:checked('zh-study-sens-sap-confirm'),
-    population_confirmed:checked('zh-study-sens-pop-confirm'),
-    response_confirmed:checked('zh-study-sens-response-confirm'),
-    assessor_confirmed:checked('zh-study-sens-assessor-confirm'),
-    cohort_confirmed:checked('zh-study-sens-cohort-confirm')
-  };
-  let tumor_reduction=null;
-  if (checked('zh-study-sens-tumor-confirm')) {
-    tumor_reduction={
-      confirmed:true,dataset:'ADTR',parameter_variable:'PARAMCD',
-      parameter_value:document.getElementById('zh-study-sens-tumor-param')?.value?.trim()||'',
-      percent_change_variable:document.getElementById('zh-study-sens-tumor-change')?.value?.trim()||'PCHG',
-      visit_variable:document.getElementById('zh-study-sens-tumor-visit')?.value?.trim()||'AVISIT',
-      date_variable:document.getElementById('zh-study-sens-tumor-date')?.value?.trim()||'ADT',
-      assessor_variable:document.getElementById('zh-study-sens-tumor-assessor-var')?.value?.trim()||'TREVAL',
-      assessor_value:document.getElementById('zh-study-sens-tumor-assessor')?.value?.trim()||'',
-      assessor_id_variable:document.getElementById('zh-study-sens-tumor-assessor-id-var')?.value?.trim()||'TREVALID',
-      assessor_id_value:document.getElementById('zh-study-sens-tumor-assessor-id')?.value?.trim()||'',
-      target_group_variable:document.getElementById('zh-study-sens-target-var')?.value?.trim()||'TRGRPID',
-      target_group_value:document.getElementById('zh-study-sens-target')?.value?.trim()||'',
-      window_end_variable:document.getElementById('zh-study-sens-window-end')?.value?.trim()||''
-    };
-  }
-  zhState.studySensitivityBusy=true;zhState.studySensitivityError='';zhState.studySensitivity=null;zhRefreshEntry();
-  try {
-    const docs=await zhPayload();
-    zhState.studySensitivity=await zhRequest('/api/sdtm/generate-study-sensitivity',{
-      ...docs,confirmed_rule_ids:[...zhState.confirmedRules],
-      variant_rule_ids:variantRuleIds,variant_evidence_quotes:variantEvidenceQuotes,
-      primary_program_reviewed:primaryReviewed,
-      base_program_sha256:await zhRawFileSha256(mainProgram[0].file),common,tumor_reduction
-    });
-    toast('三方案 SAS 候选已生成。请查看待补项，所有程序均未运行。');
-  } catch(error) {zhState.studySensitivityError=error.message;}
-  finally {zhState.studySensitivityBusy=false;zhRefreshEntry();}
-}
-
-function zhStudySensitivityView() {
-  const readiness=zhState.sensitivityReadiness;
-  const ruleCandidates=zhStudySensitivityRuleCandidates();
-  const variantRuleSpecs=[
-    {id:'lugano_fas',title:'方案 1 · IRC Lugano 2014 / FAS',criterion:'lugano 2014',population:'fas'},
-    {id:'cheson_ircev',title:'方案 2 · IRC Cheson 2007 / IRC 疗效可评价集',criterion:'cheson 2007',population:'evaluable'},
-    {id:'lugano_ircev',title:'方案 3 · IRC Lugano 2014 / IRC 疗效可评价集',criterion:'lugano 2014',population:'evaluable'}
-  ];
-  const project={};try{Object.assign(project,typeof pinfo==='function'?pinfo():{});}catch(_){}
-  const studyDefault=project.acceptanceNumber||project.studyName||project.name||'';
-  const variantEvidence=variantRuleSpecs.map(spec=>{
-    const storedId=zhState.studySensitivityRules[spec.id];
-    const matched=ruleCandidates.find(rule=>{
-      const text=String(rule.text||'').toLowerCase();
-      return text.includes(spec.criterion)&&text.includes(spec.population);
-    });
-    const locatedRule=ruleCandidates.find(rule=>/5\.2\.8\.2|includes:/i.test(String(rule.text||''))&&/PDF 物理第 29 页/.test(String(rule.location||'')));
-    const selectedId=storedId||matched?.id||locatedRule?.id||ruleCandidates[0]?.id||'';
-    const selectedRule=ruleCandidates.find(rule=>rule.id===selectedId)||ruleCandidates[0];
-    const evidence=readiness?.variant_evidence_candidates?.[spec.id];
-    const quote=zhState.studySensitivityQuotes[spec.id]??evidence?.quote??selectedRule?.text??'';
-    const options=ruleCandidates.map(rule=>`<option value="${zhEsc(rule.id)}" ${rule.id===selectedId?'selected':''}>${zhEsc(rule.location||rule.source||rule.id)} · ${zhEsc(rule.text||rule.id).slice(0,180)}</option>`).join('');
-    return `<article class="zh-study-sens-evidence"><b>${zhEsc(spec.title)}</b><label class="zh-study-sens-field"><span>关联已确认 SAP 规则</span><select id="zh-study-sens-rule-${spec.id}" onchange="zhSetStudySensitivityVariantRule('${spec.id}',this.value)">${options}</select></label><label class="zh-study-sens-field"><span>该方案的 SAP 原文引文</span><textarea id="zh-study-sens-quote-${spec.id}" rows="3" oninput="zhState.studySensitivityQuotes['${spec.id}']=this.value">${zhEsc(quote)}</textarea></label><small>系统从已上传 SAP 定位的建议位置：${zhEsc(evidence?`${evidence.source} · ${evidence.location}`:'未能自动定位，请按 SAP 原文填写')}。生成前仍需人工核实。</small></article>`;
-  }).join('');
-  const files=zhState.files.filter(item=>item.role==='main_analysis_sas');
-  const readinessBlocked=readiness&&!readiness.can_generate_study_program;
-  const generated=zhState.studySensitivity;
-  const tumorFields=(dataset)=>new Set((zhState.result?.metadata?.adam||[]).flatMap(file=>file.datasets||[]).filter(row=>String(row.name||'').toUpperCase()===dataset).flatMap(row=>row.variables||[]).map(name=>String(name).toUpperCase()));
-  const adtrFields=tumorFields('ADTR');
-  const adslFields=tumorFields('ADSL');
-  const sourceTumorDefaults={
-    parameter:'',change:adtrFields.has('PCHG')?'PCHG':'',
-    visit:adtrFields.has('AVISIT')?'AVISIT':'',date:adtrFields.has('ADT')?'ADT':'',
-    evaluator:adtrFields.has('TREVAL')?'TREVAL':'',evaluatorId:adtrFields.has('TREVALID')?'TREVALID':'',
-    group:adtrFields.has('TRGRPID')?'TRGRPID':'',window:adslFields.has('ANLENDDT')?'ANLENDDT':''
-  };
-  const resultCards=generated?(generated.programs||[]).map((item,index)=>`<article class="zh-exp-card zh-study-sens-result"><div class="zh-exp-card-head"><div><h3>方案 ${index+1} · ${zhEsc(item.title)}</h3><p>程序 SHA-256 ${zhEsc(item.program_sha256)}</p></div>${zhStatus(item.blockers?.length?'warn':'ok',item.status)}</div><p><b>SAP 预期输出</b> ${zhEsc((item.outputs||[]).join('、'))}</p><p><b>与其他方案的主要差别</b> ${zhEsc(item.diff_summary?.join('；')||'')}</p><div class="zh-exp-notice">${zhEsc(item.execution)} ${zhEsc(item.validation)}</div>${item.blockers?.length?`<ul class="zh-exp-checklist">${item.blockers.map(v=>`<li>${zhEsc(v)}</li>`).join('')}</ul>`:''}<details><summary>查看 SAS 候选源码</summary><pre>${zhEsc(item.program)}</pre></details><button class="btn small" onclick="zhDownloadText('${zhEsc(item.id)}_sensitivity_candidate.sas',zhState.studySensitivity.programs[${index}].program)">下载该方案 SAS</button></article>`).join(''):'';
-  return `${readinessBlocked?`<div class="zh-exp-notice">前置材料尚不满足程序生成条件，请先处理上方标记为必需的项目。</div>`:''}
-    <section class="zh-exp-card zh-study-sens-config"><div class="zh-exp-card-head"><div><h3>真实研究三方案 SAS 候选生成</h3><p>使用本轮已登记 SAP、ADaM define.xml 和一份主要结果 SAS。系统生成三份独立 ORR/BOR 复核程序，不读取患者级数据。</p></div>${zhStatus(files.length===1?'ok':'warn',files.length===1?files[0].file.name:'需恰好一份主要结果 SAS')}</div>
-    <div class="zh-exp-notice">程序会绑定主分析 SAS 文件指纹，但不会自动改写该文件。候选程序按确认的 SAP 和 ADaM 派生记录独立汇总，运行前仍须与主程序比较并由统计人员审阅。</div>
-    ${ruleCandidates.length?`<div class="zh-study-sens-evidence-grid">${variantEvidence}</div><small>每个方案分别绑定一条已确认规则和原文引文。引文必须能在它所关联的已上传 SAP 文件中定位。</small>`:`<div class="zh-exp-notice">尚无已确认的敏感性分析规则。请先在“规则审阅”核实 SAP 5.2.8.2，再返回中心验证。</div><button class="btn small" onclick="zhGo('rules')">前往规则审阅 →</button>`}
-    <div class="zh-study-sens-grid"><label class="zh-study-sens-field"><b>研究编号/名称</b><input id="zh-study-sens-study" value="${zhEsc(studyDefault)}" placeholder="填写研究编号"></label><label class="zh-study-sens-field"><b>Cohort 1 在 ADSL.COHORT 中的实际值</b><input id="zh-study-sens-cohort" value="EZH2突变R/R FL患者" placeholder="按 ADSL 源码及实际值核实"><small>申请人 ADSL 源码把该队列编码为 COHORTN=1，供核对的候选值。生成前仍须对照本轮材料确认。</small></label><label class="zh-study-sens-field"><b>IRC 评估者字段值 · ADRS.RSEVAL</b><input id="zh-study-sens-assessor" value="独立评估者"></label><label class="zh-study-sens-field"><b>IRC 评估者标识值 · ADRS.RSEVALID</b><input id="zh-study-sens-assessor-id" value="肿瘤学家"></label><label class="zh-study-sens-field"><b>ORR 应答值 · ADRS.AVALC</b><input id="zh-study-sens-response" value="是"></label><label class="zh-study-sens-field"><b>派生记录值 · ADRS.DTYPE</b><input id="zh-study-sens-derived" value="派生"></label></div>
-    <div class="zh-study-sens-confirmations"><b>生成前逐项确认</b><label><input id="zh-study-sens-primary-confirm" type="checkbox"> 我确认主要结果 SAS 是本研究当前版本，且已与 SAP 对照。</label><label><input id="zh-study-sens-sap-confirm" type="checkbox"> 我已确认所选引文准确表达三种敏感性分析方案。</label><label><input id="zh-study-sens-pop-confirm" type="checkbox"> 我已核实 FASFL/IRCEVFL 的定义及标志取值 Y，并确认与 SAP 分析集一致。</label><label><input id="zh-study-sens-response-confirm" type="checkbox"> 我已核实 ADRS 的 BESTOR/ORR 参数、CR/PR/SD/PD/NE 编码、应答值及缺失记录处理。</label><label><input id="zh-study-sens-assessor-confirm" type="checkbox"> 我已核实 RSEVAL、RSEVALID、DTYPE 取值对应 IRC 派生记录。</label><label><input id="zh-study-sens-cohort-confirm" type="checkbox"> 我已核实上方 COHORT 值确为 SAP 所指 Cohort 1。</label></div>
-    <details class="zh-study-sens-advanced"><summary>可选补齐方案 1 的靶病灶缩小输出</summary><p>SAP 要求 Lugano/FAS 方案额外汇总靶病灶最大及逐访视百分比缩小。必须指定经过确认的 ADTR 参数和记录，并确认分析窗口终止日期。靶病灶 SPD 参数不从字段名猜测。若无法确认，系统仍生成三套 ORR/BOR 程序，但方案 1 会标为部分完成。</p><div class="zh-study-sens-grid"><label class="zh-study-sens-field"><b>ADTR 参数编码</b><input id="zh-study-sens-tumor-param" value="${zhEsc(sourceTumorDefaults.parameter)}" placeholder="从 define.xml、参数目录和 ADTR 源码确认后填写"></label><label class="zh-study-sens-field"><b>变化百分比字段</b><input id="zh-study-sens-tumor-change" value="${zhEsc(sourceTumorDefaults.change)}"></label><label class="zh-study-sens-field"><b>分析访视字段</b><input id="zh-study-sens-tumor-visit" value="${zhEsc(sourceTumorDefaults.visit)}"></label><label class="zh-study-sens-field"><b>分析日期字段</b><input id="zh-study-sens-tumor-date" value="${zhEsc(sourceTumorDefaults.date)}"></label><label class="zh-study-sens-field"><b>肿瘤评估者字段</b><input id="zh-study-sens-tumor-assessor-var" value="${zhEsc(sourceTumorDefaults.evaluator)}"></label><label class="zh-study-sens-field"><b>IRC 评估者值</b><input id="zh-study-sens-tumor-assessor" value="独立评估者"></label><label class="zh-study-sens-field"><b>评估者标识字段</b><input id="zh-study-sens-tumor-assessor-id-var" value="${zhEsc(sourceTumorDefaults.evaluatorId)}"></label><label class="zh-study-sens-field"><b>评估者标识值</b><input id="zh-study-sens-tumor-assessor-id" value="肿瘤学家"></label><label class="zh-study-sens-field"><b>靶病灶分组字段</b><input id="zh-study-sens-target-var" value="${zhEsc(sourceTumorDefaults.group)}"></label><label class="zh-study-sens-field"><b>靶病灶分组取值</b><input id="zh-study-sens-target" placeholder="按 ADTR 实际编码确认"></label><label class="zh-study-sens-field"><b>分析窗口终止日期字段（ADSL）</b><input id="zh-study-sens-window-end" value="${zhEsc(sourceTumorDefaults.window)}" placeholder="须覆盖进展/死亡/撤回/新疗法/截止"></label></div><label class="zh-study-sens-attest"><input id="zh-study-sens-tumor-confirm" type="checkbox"> 我已确认上述 ADTR 字段编码及窗口日期代表 SAP 定义的靶病灶百分比变化，并覆盖所有停止条件。</label></details>
-    <div class="zh-exp-actions"><button class="btn primary" onclick="zhGenerateStudySensitivity()" ${!readiness?.can_generate_study_program||ruleCandidates.length===0||files.length!==1||zhState.studySensitivityBusy?'disabled':''}>${zhState.studySensitivityBusy?'正在生成三套候选…':'生成三方案 SAS 候选'}</button><span class="zh-exp-hint">表壳缺少时仍可生成源码，但不能确认最终表格展示格式。生成不等于运行或验证。</span></div>${zhState.studySensitivityError?`<div class="zh-exp-error">${zhEsc(zhState.studySensitivityError)}</div>`:''}</section>
-    ${generated?`<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h3>三方案生成结果</h3><p>快照 ${zhEsc(generated.snapshot_id)} · 基准 SAS ${zhEsc(generated.base_program_sha256)}</p></div>${zhStatus(generated.status==='candidate_programs_generated'?'ok':'warn',generated.status)}</div><div class="zh-exp-notice">${zhEsc(generated.primary_program_relationship)} ${zhEsc(generated.execution)} ${zhEsc(generated.validation)}</div><p>${zhEsc(generated.note)}</p><div class="zh-study-sens-results">${resultCards}</div></section>`:''}`;
+function zhGenericSensitivityView() {
+  const primary=zhSensitivityPrimary();
+  const review=zhState.sensitivityReviewSnapshot===primary?zhState.sensitivityPrimaryReview:null;
+  const adj=zhState.sensitivityAdjustment;
+  const confirmedRules=(zhState.result?.rules||[]).filter(rule=>zhState.confirmedRules.has(rule.id));
+  const aiResult=zhState.sensitivityAiResult?.primary===primary?zhState.sensitivityAiResult:null;
+  const aiSuggestions=aiResult?.suggestions || aiResult?.patches || [];
+  const aiRulePicker=confirmedRules.length?`<fieldset><legend>本次发送的规则</legend><p class="zh-exp-hint">请选择适用于这项调整的已核对条款。需要同时选择相关的主分析依据与明确调整方法的条款。</p>${confirmedRules.map(rule=>`<label class="zh-exp-attest"><input type="checkbox" ${zhState.sensitivityAiRuleIds.has(rule.id)?'checked':''} onchange="zhToggleSensitivityAiRule(${zhEsc(JSON.stringify(rule.id))},this.checked)"><span><b>${zhEsc(rule.name)} · ${zhEsc(rule.location||rule.id)}</b><br>${zhEsc(rule.text||'')}</span></label>`).join('')}</fieldset>`:'<p class="zh-exp-hint">请先在规则审阅中勾选相关条款的“已核对”。</p>';
+  const aiPanel=`<div class="zh-exp-card zh-sensitivity-ai"><div class="zh-exp-card-head"><div><b>AI 辅助提出敏感性分析修改建议</b><p>模型根据所选已核对的 SAP 条款、ADaM 字段定义和主要程序快照提出候选。所有建议都需审核。</p></div>${zhStatus(aiResult?'warn':'neutral',aiResult?'待人工核对':'尚未调用')}</div>${aiRulePicker}<label class="zh-exp-attest"><input data-sensitivity-ai-consent type="checkbox" ${zhState.sensitivityAiConsent?'checked':''} onchange="zhState.sensitivityAiConsent=this.checked;zhState.sensitivityAiError='';zhRefreshEntry()"><span>我确认已获准将所选已核对的 SAP 条款、ADaM 字段定义、主要程序快照和本次调整口径发给已配置的模型服务。</span></label><div class="zh-exp-actions"><button data-sensitivity-ai-button class="btn small" onclick="zhSuggestSensitivityWithAI()" ${!primary||zhState.sensitivityAiBusy?'disabled':''}>${zhState.sensitivityAiBusy?'模型正在分析…':'调用大模型提出建议'}</button><span class="zh-exp-hint">调用前请确认材料发送权限，模型结果仍需逐条人工核对。</span></div><div data-sensitivity-ai-output>${zhState.sensitivityAiError?`<div class="zh-exp-error">${zhEsc(zhState.sensitivityAiError)}</div>`:''}${aiResult?`<div class="zh-exp-notice"><b>模型结果仅为候选</b> ${zhEsc(aiResult.summary||'请逐条核对模型引用、字段和代码位置。')}${aiResult.model_status?` · 状态：${zhEsc(aiResult.model_status)}`:''}${aiResult.model_invocation_id?` · <a href="/api/ai/manifest/${encodeURIComponent(aiResult.model_invocation_id)}" target="_blank" rel="noopener">查看模型调用记录</a>`:''}</div>${aiResult.model_errors?.length?`<div class="zh-exp-error">${aiResult.model_errors.map(item=>zhEsc(item)).join('；')}</div>`:''}${aiResult.blockers?.length?`<div class="zh-exp-blockers"><b>模型无法确定的内容</b><ul>${aiResult.blockers.map(item=>`<li>${zhEsc(item)}</li>`).join('')}</ul></div>`:''}${aiSuggestions.length?`<div class="zh-exp-table-wrap"><table class="zh-exp-table"><thead><tr><th>建议</th><th>规则依据</th><th>受影响步骤</th><th>调整说明</th><th>代码候选</th><th>操作</th></tr></thead><tbody>${aiSuggestions.map((item,index)=>`<tr><td>${index+1}</td><td>${zhEsc(item.evidence_quote||item.evidence||'未提供')}</td><td>${zhEsc(item.affected_step||item.step||'未定位')}</td><td>${zhEsc(item.rationale||item.question||'未说明')}</td><td><details><summary>查看原代码、修改后代码和引用字段</summary><b>原代码</b><pre>${zhEsc(item.before||'未提供')}</pre><b>修改后代码</b><pre>${zhEsc(item.after||'未提供')}</pre><small>模型声明的 ADaM 字段 ${zhEsc((item.field_references||[]).join('、')||'无')}</small></details></td><td><button class="btn small" onclick="zhApplySensitivityAiSuggestion(${index})">填入人工复核项</button></td></tr>`).join('')}</tbody></table></div>`:'<div class="zh-exp-empty">模型没有返回可用建议。请补充 SAP 调整口径或检查主程序和规则材料。</div>'}`:''}</div></div>`;
+  const patches=zhState.sensitivityPatches.map((patch,index)=>`<article class="zh-sens-patch" data-sensitivity-patch="${index}"><div class="zh-exp-card-head"><div><b>代码改动 ${index+1}</b><p>每项改动都需绑定一条已确认规则并能在主程序中唯一定位。</p></div>${zhState.sensitivityPatches.length>1?`<button class="btn small" onclick="zhRemoveSensitivityPatch(${index})">移除此项</button>`:''}</div>
+    <label class="zh-study-sens-field"><b>关联的已确认规则</b><select data-patch-rule onchange="zhSelectSensitivityPatchRule(${index},this.value)"><option value="">请选择规则</option>${confirmedRules.map(rule=>`<option value="${zhEsc(rule.id)}" ${patch.rule_id===rule.id?'selected':''}>${zhEsc(rule.id)} · ${zhEsc(rule.name)} · ${zhEsc(rule.location)}</option>`).join('')}</select></label>
+    <label class="zh-study-sens-field"><b>规则原文</b><textarea data-patch-quote rows="3" oninput="zhUpdateSensitivityPatch(${index},'evidence_quote',this.value)">${zhEsc(patch.evidence_quote)}</textarea></label>
+    <div class="form-row"><label class="zh-study-sens-field"><b>受影响的主程序步骤</b><select onchange="zhSelectSensitivityStep(${index},this.value)"><option value="">选择步骤，系统会填入该步骤原文</option>${(review?.steps||[]).map(step=>`<option value="${step.id}" ${patch.affected_step===`${step.kind}，主程序第 ${step.line_start}–${step.line_end} 行`?'selected':''}>${zhEsc(step.kind)} · L${step.line_start}–${step.line_end} · 读取 ${zhEsc(step.reads.join(', ')||'未识别')} · 产生 ${zhEsc(step.writes.join(', ')||'未识别')}</option>`).join('')}</select><input data-patch-step value="${zhEsc(patch.affected_step)}" placeholder="说明代码步骤及其作用" oninput="zhUpdateSensitivityPatch(${index},'affected_step',this.value)"></label><label class="zh-study-sens-field"><b>为什么要改这一步</b><textarea data-patch-reason rows="3" placeholder="说明此步骤如何落实已确认的敏感性口径" oninput="zhUpdateSensitivityPatch(${index},'rationale',this.value)">${zhEsc(patch.rationale)}</textarea></label></div>
+    <label class="zh-study-sens-field"><b>主程序中要替换的原代码</b><textarea data-patch-before rows="7" spellcheck="false" placeholder="选上方步骤会带出代码。请保留要改代码的原样文本，并确保该片段在主程序中只出现一次。" oninput="zhUpdateSensitivityPatch(${index},'before',this.value)">${zhEsc(patch.before)}</textarea></label>
+    <label class="zh-study-sens-field"><b>按已确认规则修改后的 SAS 代码</b><textarea data-patch-after rows="7" spellcheck="false" placeholder="填写该段调整后的代码。系统会生成精确替换和前后差异，不会自行推断统计方法。" oninput="zhUpdateSensitivityPatch(${index},'after',this.value)">${zhEsc(patch.after)}</textarea></label></article>`).join('');
+  const generated=zhState.sensitivity;
+  return `<section class="zh-exp-card zh-generic-sens"><div class="zh-exp-card-head"><div><h3>按本研究规则编制敏感性 SAS 候选</h3><p>逐项指定原程序需要修改的代码，核对生成后的逐行差异。</p></div>${zhStatus(primary?'warn':'neutral',primary?'可检查主程序':'待选择主程序')}</div>
+    <div class="zh-exp-notice"><b>操作边界</b> 系统不会自行决定要改变的统计口径。下方 AI 只能依据已选材料提出修改候选，不能批准医学方法或直接运行代码。请先从 SAP/获批规则确认“属性、原口径、调整口径”，再逐项人工核对模型建议，最后由系统执行精确文本替换和安全检查。</div>
+    ${!primary?`<div class="zh-exp-empty">${zhState.sensitivityPrimaryReviewError?zhEsc(zhState.sensitivityPrimaryReviewError):zhState.sensitivityPrimarySource?'正在读取已登记的主程序…':'请选择本轮已登记的主分析 SAS，或使用“程序复核”形成的快照。'}</div>`:`<p>${primary.source_file?`<b>来源文件</b> ${zhEsc(primary.source_file)} · `:''}<b>主程序快照</b> ${zhEsc(primary.snapshot_id)} · SHA-256 <code>${zhEsc(primary.program_sha256)}</code></p>${zhState.sensitivityPrimaryReviewError?`<div class="zh-exp-error">主程序拆解失败：${zhEsc(zhState.sensitivityPrimaryReviewError)} <button class="btn small" onclick="zhInspectSensitivityPrimary()">重试</button></div>`:''}${review?`<div class="zh-exp-check-grid"><article><b>识别到的程序步骤</b><span>${review.steps.length} 项，按 DATA/PROC 边界拆分，供人工定位。</span>${zhStatus('warn','静态候选')}</article><article><b>外部依赖线索</b><span>${review.dependencies.length} 项。宏展开和动态路径需另行核对。</span>${zhStatus(review.dependencies.length?'warn':'ok',review.dependencies.length?'待核':'未扫描到')}</article><article><b>基准程序结构项</b><span>${(primary.structural_issues||[]).length?primary.structural_issues.join('；'):'未发现生成器标记的结构缺项。仍需人工确认主程序完整性。'}</span>${zhStatus((primary.structural_issues||[]).length?'warn':'ok',(primary.structural_issues||[]).length?'有阻断':'待人工确认')}</article><article><b>基准程序静态提示</b><span>${(primary.static_issues||[]).map(item=>`${item.title}：${item.detail}`).join('；')||'未发现静态扫描提示。静态检查不等于语法或统计验证。'}</span>${zhStatus((primary.static_issues||[]).length?'warn':'ok',(primary.static_issues||[]).length?'需审阅':'未发现')}</article><article><b>源码占位项</b><span>${review.blockers.length?review.blockers.join('；'):'未发现明显占位标记。仍需人工确认程序完整性。'}</span>${zhStatus(review.blockers.length?'warn':'ok',review.blockers.length?'有阻断':'待人工确认')}</article></div>${review.environment_warnings?.length?`<div class="zh-exp-notice">${review.environment_warnings.map(zhEsc).join('；')}</div>`:''}`:''}
+    <div class="zh-study-sens-grid"><label class="zh-study-sens-field"><b>要调整的估计目标属性</b><input id="zh-sens-attribute" value="${zhEsc(adj.attribute)}" oninput="zhUpdateSensitivityAdjustment('attribute',this.value)" placeholder="按 SAP 填写，例如目标人群、缺失数据处理或伴发事件策略"></label><label class="zh-study-sens-field"><b>主要分析原口径</b><textarea id="zh-sens-primary-definition" rows="3" oninput="zhUpdateSensitivityAdjustment('primary_definition',this.value)" placeholder="摘录本研究主要分析当前采用的口径">${zhEsc(adj.primary_definition)}</textarea></label><label class="zh-study-sens-field"><b>敏感性分析调整口径</b><textarea id="zh-sens-adjusted-definition" rows="3" oninput="zhUpdateSensitivityAdjustment('sensitivity_definition',this.value)" placeholder="摘录本研究敏感性分析改变后的口径">${zhEsc(adj.sensitivity_definition)}</textarea></label></div>
+    <label class="zh-study-sens-attest"><input type="checkbox" id="zh-sens-spec-confirmed" ${adj.specification_confirmed?'checked':''} onchange="zhUpdateSensitivityAdjustment('specification_confirmed',this.checked)"> 我已对照本轮 SAP 或方案核实调整属性、原口径和调整口径。</label>
+    <label class="zh-study-sens-attest"><input type="checkbox" id="zh-sens-primary-reviewed" ${adj.primary_reviewed?'checked':''} onchange="zhUpdateSensitivityAdjustment('primary_reviewed',this.checked)"> 我已核对主程序来源、版本、用途及主要分析逻辑。测试材料生成的候选仅作流程测试。</label>
+    ${aiPanel}
+    <h4>受影响程序步骤和代码改动</h4>${patches}<button class="btn small" onclick="zhAddSensitivityPatch()">＋ 添加受影响步骤</button>
+    <div class="zh-exp-actions"><button class="btn primary" onclick="zhTrySensitivity()" ${!primary||zhState.sensitivityBusy||!review||review.blockers?.length||(primary.structural_issues||[]).length?'disabled':''}>${zhState.sensitivityBusy?'正在生成候选…':'生成敏感性 SAS 候选'}</button><span class="zh-exp-hint">${review?.blockers?.length||(primary?.structural_issues||[]).length?'主程序有占位或结构缺项，请先修订主程序。':'生成不等于 SAS 已运行或结果已验证。'}</span></div>${zhState.sensitivityError?`<div class="zh-exp-error">${zhEsc(zhState.sensitivityError)}</div>`:''}`}
+    ${generated?`<section class="zh-exp-card zh-sens-result"><div class="zh-exp-card-head"><div><h3>敏感性 SAS 候选及变更依据${generated.test_source?' · 仅供流程测试':''}</h3><p>基于快照 ${zhEsc(generated.base_snapshot_id)} · SHA-256 ${zhEsc(generated.program_sha256)}</p></div>${zhStatus('warn',generated.status)}</div><div class="zh-exp-notice">${zhEsc(generated.completion_claim)} ${zhEsc(generated.execution)}</div><p class="zh-exp-hint">${zhEsc(generated.approval_note||'')}</p><p><b>调整属性</b> ${zhEsc(generated.adjustment.attribute)}</p><p><b>主要分析原口径</b> ${zhEsc(generated.adjustment.primary_definition)}</p><p><b>敏感性调整口径</b> ${zhEsc(generated.adjustment.sensitivity_definition)}</p><h4>修改对照</h4><div class="zh-exp-table-wrap"><table class="zh-exp-table"><thead><tr><th>程序位置</th><th>规则依据</th><th>调整原因</th></tr></thead><tbody>${generated.patches.map(item=>`<tr><td>${zhEsc(item.affected_step)} · L${item.line_start}–${item.line_end}</td><td>${zhEsc(item.rule_source)} · ${zhEsc(item.rule_location)}<br>${zhEsc(item.evidence_quote)}</td><td>${zhEsc(item.rationale)}</td></tr>`).join('')}</tbody></table></div><details open><summary>查看逐行代码差异</summary><pre>${zhEsc(generated.diff)}</pre></details><details><summary>查看完整敏感性 SAS 候选</summary><pre>${zhEsc(generated.program)}</pre></details><button class="btn small" onclick="zhDownloadText('sensitivity_candidate.sas',zhState.sensitivity.program)">下载 SAS 候选</button><button class="btn small" onclick="zhDownloadText('sensitivity_candidate.diff',zhState.sensitivity.diff)">下载代码差异</button></section>`:''}</section>`;
 }
 
 function zhCodePanel() {
@@ -1738,31 +1943,20 @@ function zhCodePanel() {
 
 function zhValidationPanel() {
   if (!zhState.result) return `${zhWorkflowBanner('validation')}<section class="zh-exp-card"><div class="zh-exp-empty">上传并解析本研究材料后，这里显示本轮交付状态。真实 SAS 运行和数值复核在中心获批环境进行。</div></section>`;
-  const candidate=zhState.primary;
-  const primaryBlockers=candidate?[...(candidate.structural_issues||[]),...(candidate.static_issues||[])]:[];
-  const sensitivityRuleText=(zhState.result.rules||[]).map(rule=>`${rule.name||''} ${rule.text||''}`).join(' ');
-  const hasStudySpecificVariants=Boolean(zhState.sensitivityReadiness?.sensitivity_variants?.length)
-    || (/lugano\s*2014/i.test(sensitivityRuleText)&&/sensitivity analysis|敏感性分析/i.test(sensitivityRuleText));
-  const sensitivity=hasStudySpecificVariants
-    ? `${zhSensitivityReadinessView()}${zhStudySensitivityView()}`
-    : !candidate
-      ? '<div class="zh-exp-notice">尚未生成主要结果程序候选。敏感性分析需要基于已确认的主要结果程序。</div>'
-      : primaryBlockers.length
-        ? `<div class="zh-exp-notice">当前候选程序仍有 ${primaryBlockers.length} 项待补或待核问题。先处理这些问题，并由独立审阅人员确认主要结果程序；当前不能据此形成敏感性程序。</div><ul class="zh-exp-checklist">${primaryBlockers.slice(0,12).map(item=>`<li>${zhEsc(item.title||item)}</li>`).join('')}</ul>`
-        : `<div class="zh-exp-notice">主要程序候选的静态阻断项为 0，但这不代表程序已执行或结果正确。敏感性分析需要有明确调整规则，并基于已生成的连续、二分类或 KM 疗效候选程序。</div>${['continuous','binary','km'].includes(zhState.analysisTask)?`<button class="btn" onclick="zhTrySensitivity()" ${zhState.busy?'disabled':''}>${zhState.sensitivity?'重新生成敏感性候选':'生成敏感性 SAS 候选'}</button>`:'<div class="zh-exp-hint">当前任务为基线或 TEAE，不能从该任务生成主要疗效敏感性程序。</div>'}${zhState.sensitivity?`<details><summary>查看敏感性 SAS 候选 · SHA-256 ${zhEsc(zhState.sensitivity.program_sha256)}</summary><pre>${zhEsc(zhState.sensitivity.program)}</pre></details><button class="btn small" onclick="zhDownloadText('review_sensitivity.sas',zhState.sensitivity.program)">下载敏感性 SAS 候选</button><div class="zh-exp-hint">${zhEsc(zhState.sensitivity.execution||'尚未执行或验证')}</div>`:''}`;
+  const sensitivityPanel=zhSensitivityPanel();
   const validationItems=[
     ['资料与规则','检查材料版本、原文出处、规则和映射确认状态。页面报告候选或待核数量，不作自动签核。','页面可查看'],
     ['程序与环境','下载候选程序，在获批 SAS 环境审阅并执行。记录 SAS 版本、宏依赖、Log 和代码哈希。','本 PoC 未执行'],
     ['独立结果复核','由独立程序或参考结果按确认主键比对样本集合、人数、分母、统计量和展示值。','本 PoC 无临床数据，未复算'],
     ['专家差异处置','针对差异记录根因、依据、影响、修改或接受理由及复算结果。','需中心完成']
   ];
-  return `${zhStageGuide('validation')}<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>本轮验证状态</h2><p>资料解析只表示静态处理完成，不能据此认定统计结果通过验证。</p></div>${zhStatus('warn','SAS 未在本机执行')}</div>${zhSummaryCards()}<div class="zh-exp-check-grid">${validationItems.map(([title,detail,status])=>`<article><b>${zhEsc(title)}</b><span>${zhEsc(detail)}</span>${zhStatus('warn',status)}</article>`).join('')}</div><div class="zh-exp-card-head" style="margin-top:18px"><div><h2>敏感性分析准备情况</h2><p>先确认主要结果程序、敏感性规则、分析字段和分析人群，再生成对应的程序候选。</p></div></div>${sensitivity}</section><section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>本项目技术报告与操作文件</h2><p>包含真实材料边界、模型调用记录、工作流、结果解释和逐步操作说明。</p></div></div><div class="zh-exp-downloads"><a href="/experiment-results/真实材料AI接入技术报告_20261208.pdf" download>技术报告 PDF</a><a href="/experiment-results/真实材料AI接入技术报告_20261208.docx" download>技术报告 Word</a><a href="/experiment-results/真实材料AI接入技术报告_20261208.html" target="_blank" rel="noopener">在线阅读技术报告</a><a href="/experiment-results/真实材料系统流程与使用指南_20261208.pdf" download>使用指南 PDF</a><a href="/experiment-results/真实材料系统流程与使用指南_20261208.docx" download>使用指南 Word</a><a href="/experiment-results/真实材料系统流程与使用指南_20261208.html" target="_blank" rel="noopener">在线阅读使用指南</a><a href="/experiment-results/真实材料AI审阅流程_20261208.svg" download>下载系统流程图</a><a href="/experiment-results/真实材料AI调用记录_20261208.json" download>下载模型调用审计记录</a><a href="/experiment-results/20261127统计审评实验报告.pdf" download>20261127 实验报告 PDF</a><a href="/experiment-results/20261127统计审评实验报告.docx" download>20261127 实验报告 Word</a></div></section>`;
+  return `${sensitivityPanel}${zhStageGuide('validation')}<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>本轮验证状态</h2><p>资料解析只表示静态处理完成，不能据此认定统计结果通过验证。</p></div>${zhStatus('warn','SAS 未在本机执行')}</div>${zhSummaryCards()}<div class="zh-exp-check-grid">${validationItems.map(([title,detail,status])=>`<article><b>${zhEsc(title)}</b><span>${zhEsc(detail)}</span>${zhStatus('warn',status)}</article>`).join('')}</div></section>`;
 }
 
 function zhWorkflowBanner(page) {
   const names=[['sources','1 材料与来源'],['rules','2 规则审阅'],['compare','3 程序解读'],['code','4 代码工作台'],['validation','5 中心验证']];
   const current=names.findIndex(item=>item[0]===page);
-  const status=[zhState.result?'已解析':'待资料',zhState.agentReview?`Agent 已运行 · ${zhState.agentReview.rules?.length||0} 条候选待核`:zhState.result?`${zhState.result.rules.length} 条规则候选`:'待解析',zhState.result?`${zhState.result.applicant_program.steps.length} 个步骤`:'待源码',zhState.primary?`${zhState.primary.static_issues.length+zhState.primary.structural_issues.length} 项待核`:`已确认 ${zhState.mappings.filter(row=>row.confirmed).length} 条映射`,zhState.primary?'待中心运行':'待生成候选'];
+  const status=[zhState.result?'已解析':'待资料',zhState.agentReview?`Agent 已运行 · ${zhState.agentReview.rules?.length||0} 条候选待核`:zhState.result?`${zhState.result.rules.length} 条规则候选`:'待解析',zhState.result?`${zhState.result.applicant_program.steps.length} 个步骤`:'待源码',zhState.primary?`${zhState.primary.static_issues.length+zhState.primary.structural_issues.length} 项待核`:`已确认 ${zhState.mappings.filter(row=>row.confirmed).length} 条映射`,zhValidationStatus()];
   return `<section class="zh-exp-rail"><div class="zh-rail-heading"><b>本研究 SDTM→ADaM 流程</b><span>流程状态嵌入智航原有工作入口</span></div><div class="zh-rail-grid">${names.map(([id,label],i)=>`<button class="zh-rail-step ${i===current?'active':''} ${zhState.result&&i<3?'past':''}" onclick="nav('${id}')"><span class="zh-rail-number">${i+1}</span><span class="zh-rail-text"><b>${label.slice(2)}</b><small>${zhEsc(status[i])}</small></span>${i<names.length-1?'<i>→</i>':''}</button>`).join('')}</div></section>`;
 }
 
@@ -1801,14 +1995,16 @@ function zhInstallOriginalEntries() {
     return zhWorkflowBanner('code')+(zhState.result?zhCodePanel():`${zhStageGuide('code')}<section class="zh-exp-card"><div class="zh-exp-empty">代码候选需在材料解析、规则确认和变量映射复核后生成。</div><button class="btn small" onclick="nav('sources')">上传本研究材料 →</button></section>`);
   });
   zhWrapOriginalEntry('validationView', () => function(){
-    if (zhState.result && !zhState.sensitivityReadiness && !zhState.sensitivityReadinessLoading && !zhState.sensitivityReadinessError) {
-      setTimeout(() => zhLoadSensitivityReadiness(), 0);
+    if (zhState.result) setTimeout(zhEnsureSensitivityInputs, 0);
+    const primary=zhSensitivityPrimary();
+    if (primary && zhState.sensitivityReviewSnapshot!==primary && zhState.sensitivityReviewInFlight!==primary) {
+      setTimeout(() => zhInspectSensitivityPrimary(), 0);
     }
     return zhWorkflowBanner('validation')+(zhState.result?zhValidationPanel():`${zhStageGuide('validation')}<section class="zh-exp-card"><div class="zh-exp-empty">先在“资料与证据”上传本研究所需的 define.xml、SAP/规则材料和申请人 SAS 源码并完成解析，再按顺序确认规则、审阅程序和生成主要结果候选。本工作台不接收受试者级数据。</div><button class="btn small" onclick="nav('sources')">打开资料上传 →</button></section>`);
   });
   zhWrapOriginalEntry('estimandView', () => function(){
     const materialsTabs = typeof materialsRuleTabs === 'function' ? materialsRuleTabs() : '';
-    return `${materialsTabs}${zhWorkflowBanner('rules')}<section class="zh-exp-card"><div class="zh-exp-card-head"><div><h2>估计目标核对</h2><p>按本研究方案与 SAP 确认治疗条件、目标人群、终点、伴发事件处理和汇总方式。</p></div>${zhStatus('neutral',zhState.result?'等待人工核对':'等待资料')}</div><div class="zh-exp-empty">页面不会预填任何研究的估计目标。请先上传本研究方案和 SAP，再结合原文逐项确认。</div><button class="btn small" onclick="nav('sources')">上传本研究资料 →</button></section>`;
+    return materialsTabs+zhWorkflowBanner('rules')+zhEstPanel();
   });
   zhWrapOriginalEntry('feedbackView', original => function(){
     const currentFeedback=reviewData.feedback.filter(item=>item.project?.id===pinfo().id);
@@ -1900,6 +2096,18 @@ const zhOriginalRender = render;
 render = function(){
   const projectLabel=document.getElementById('zh-project-label');
   if(projectLabel) projectLabel.textContent=typeof hasConfirmedIntake==='function'&&hasConfirmedIntake()?(pinfo().acceptanceNumber||pinfo().studyName||'当前研究'):'统计审评工作台';
-  return zhOriginalRender();
+  const result=zhOriginalRender();
+  // render() replaces the native inputs. Restore the selected names so the
+  // picker never contradicts the material list after the next selection.
+  if (typeof DataTransfer==='function') {
+    for (const input of document.querySelectorAll('input[data-zh-slot]')) {
+      const files=zhState.files.filter(item=>item.slot===input.dataset.zhSlot).map(item=>item.file);
+      if (!files.length) continue;
+      const selection=new DataTransfer();
+      files.forEach(file=>selection.items.add(file));
+      input.files=selection.files;
+    }
+  }
+  return result;
 };
 render();

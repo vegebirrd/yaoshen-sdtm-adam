@@ -18,6 +18,7 @@ from poc.sdtm_review import (
     generate_sensitivity_program,
 )
 from poc.study_sensitivity import generate_study_sensitivity_programs
+from poc.sensitivity import generate_sensitivity_candidate, inspect_primary_program
 
 
 class CoreTests(unittest.TestCase):
@@ -33,6 +34,250 @@ class CoreTests(unittest.TestCase):
       <ItemGroupDef OID="IG.ADSL" Name="ADSL"><ItemRef ItemOID="IT.AGE.A"/></ItemGroupDef>
     </MetaDataVersion></Study></ODM>'''
 
+    def _generic_sensitivity_input(self):
+        import hashlib
+        primary_text = (
+            "data work.main;\n"
+            "  set adam.adsl;\n"
+            "  if AVISIT='Week 12';\n"
+            "run;\n"
+            "proc means data=work.main; var CHG; run;\n"
+        )
+        documents = [
+            {"filename":"adam_define.xml","kind":"xml","role":"adam_define","text":self.ADAM_DEFINE},
+            {"filename":"confirmed_sap.txt","kind":"txt","role":"screened_rules","text":"敏感性分析采用第8周访视作为替代分析时点。"},
+        ]
+        analysis = analyze_sdtm_review(documents)
+        rule = next(item for item in analysis["rules"] if item["name"] == "敏感性分析")
+        payload = {
+            "confirmed_rule_ids":[rule["id"]],
+            "primary_program_reviewed":True,
+            "primary_program":{
+                "text":primary_text,"snapshot_id":"SNAP-GEN-01",
+                "sha256":hashlib.sha256(primary_text.encode()).hexdigest(),
+            },
+            "adjustment":{
+                "attribute":"访视时点",
+                "primary_definition":"主要分析采用第12周访视",
+                "sensitivity_definition":"敏感性分析采用第8周访视",
+                "specification_confirmed":True,
+            },
+            "patches":[{
+                "rule_id":rule["id"],
+                "evidence_quote":"敏感性分析采用第8周访视作为替代分析时点。",
+                "affected_step":"DATA 步骤中的访视筛选",
+                "rationale":"SAP 指定的替代分析时点与主分析不同。",
+                "before":"  if AVISIT='Week 12';",
+                "after":"  if AVISIT='Week 8';",
+            }],
+        }
+        return documents, payload
+
+    def test_generic_sensitivity_candidate_uses_confirmed_rule_and_primary_snapshot(self):
+        documents, payload = self._generic_sensitivity_input()
+        result = generate_sensitivity_candidate(documents, payload)
+        self.assertIn("if AVISIT='Week 8';", result["program"])
+        self.assertEqual(result["base_snapshot_id"], "SNAP-GEN-01")
+        self.assertEqual(result["patches"][0]["line_start"], 3)
+        self.assertIn("Week 12", result["diff"])
+        self.assertIn("未运行", result["execution"])
+
+    def test_generic_sensitivity_candidate_blocks_unconfirmed_or_untraceable_change(self):
+        documents, payload = self._generic_sensitivity_input()
+        payload["confirmed_rule_ids"] = []
+        with self.assertRaisesRegex(ValueError, "已确认的规则"):
+            generate_sensitivity_candidate(documents, payload)
+        documents, payload = self._generic_sensitivity_input()
+        payload["patches"][0]["evidence_quote"] = "SAP里没有这句话"
+        with self.assertRaisesRegex(ValueError, "无法在所选规则原文中回查"):
+            generate_sensitivity_candidate(documents, payload)
+
+    def test_generic_candidate_preserves_test_provenance_and_rejects_incomplete_edits(self):
+        import hashlib
+        documents, payload = self._generic_sensitivity_input()
+        primary = payload["primary_program"]
+        marker = "/* SOFTWARE TEST ONLY */"
+        primary["text"] = marker + "\n" + primary["text"]
+        primary["sha256"] = hashlib.sha256(primary["text"].encode()).hexdigest()
+        result = generate_sensitivity_candidate(documents, payload)
+        self.assertTrue(result["test_source"])
+        self.assertIn(marker, result["program"])
+        payload["patches"][0]["after"] = "/* TODO: add adjustment */"
+        with self.assertRaisesRegex(ValueError, "未完成项"):
+            generate_sensitivity_candidate(documents, payload)
+        payload["patches"][0].update(before=marker, after="/* replaced */")
+        with self.assertRaisesRegex(ValueError, "测试用途标识"):
+            generate_sensitivity_candidate(documents, payload)
+
+    def test_generic_sensitivity_candidate_blocks_ambiguous_or_stale_primary_program(self):
+        documents, payload = self._generic_sensitivity_input()
+        payload["primary_program"]["text"] += "* if AVISIT='Week 12';\n"
+        payload["primary_program"]["sha256"] = __import__("hashlib").sha256(payload["primary_program"]["text"].encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "出现 2 次"):
+            generate_sensitivity_candidate(documents, payload)
+        documents, payload = self._generic_sensitivity_input()
+        payload["primary_program"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            generate_sensitivity_candidate(documents, payload)
+        documents, payload = self._generic_sensitivity_input()
+        payload["primary_program"]["structural_issues"] = ["主要模型方法尚未确认"]
+        with self.assertRaisesRegex(ValueError, "结构项"):
+            generate_sensitivity_candidate(documents, payload)
+
+    def test_primary_program_inspection_returns_steps_and_rejects_bad_fingerprint(self):
+        import hashlib
+        text = "data x; set y; run;\nproc means data=x; run;"
+        payload = {"text":text,"snapshot_id":"S1","sha256":hashlib.sha256(text.encode()).hexdigest()}
+        result = inspect_primary_program(payload)
+        self.assertGreaterEqual(len(result["steps"]), 2)
+        self.assertEqual(result["sha256"], payload["sha256"])
+        payload["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            inspect_primary_program(payload)
+
+    def test_server_generic_sensitivity_routes_inspection_and_candidate_generation(self):
+        import base64, json
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        from urllib.request import Request, urlopen
+        from poc.server import Handler
+
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            docs,payload=self._generic_sensitivity_input()
+            encoded=[{"filename":item["filename"],"role":item["role"],"content_base64":base64.b64encode(item["text"].encode()).decode()} for item in docs]
+            inspect_body={"no_clinical_data_attested":True,"primary_program":payload["primary_program"]}
+            request=Request(f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/inspect-primary-program",data=json.dumps(inspect_body).encode(),headers={"Content-Type":"application/json"},method="POST")
+            with urlopen(request,timeout=5) as response:
+                inspected=json.loads(response.read().decode())
+            self.assertGreaterEqual(len(inspected["steps"]),2)
+
+            body={**payload,"no_clinical_data_attested":True,"documents":encoded}
+            request=Request(f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/generate-sensitivity-candidate",data=json.dumps(body).encode(),headers={"Content-Type":"application/json"},method="POST")
+            with urlopen(request,timeout=5) as response:
+                result=json.loads(response.read().decode())
+            self.assertIn("if AVISIT='Week 8';",result["program"])
+            self.assertIn("Week 12",result["diff"])
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=2)
+
+    def test_server_ai_sensitivity_suggest_verifies_model_patch_before_returning(self):
+        import base64, json
+        from http.server import ThreadingHTTPServer
+        from tempfile import TemporaryDirectory
+        from threading import Thread
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        from unittest.mock import patch
+        from poc.ai_traceability import AITraceabilityManager
+        from poc.server import Handler
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            documents, payload = self._generic_sensitivity_input()
+            documents[0]["text"] = documents[0]["text"].replace('Name="ADSL"', 'Name="ADLB"').replace(
+                '<ItemDef OID="IT.AGE.A"', '<ItemDef OID="IT.AVISIT" Name="AVISIT" DataType="text"/><ItemDef OID="IT.AGE.A"'
+            ).replace('<ItemRef ItemOID="IT.AGE.A"/>', '<ItemRef ItemOID="IT.AGE.A"/><ItemRef ItemOID="IT.AVISIT"/>')
+            documents.append({"filename": "unselected.sas", "role": "applicant_sas", "text": "/* EXCLUDE_FROM_MODEL_REQUEST */"})
+            documents.append({"filename": "primary_lab.sas", "role": "main_analysis_sas", "text": payload["primary_program"]["text"].replace("adam.adsl", "adam.adlb").replace("\n", "\r\n")})
+            encoded = [
+                {"filename": item["filename"], "role": item["role"],
+                 "content_base64": base64.b64encode(item["text"].encode()).decode()}
+                for item in documents
+            ]
+            rule_id = payload["confirmed_rule_ids"][0]
+            model_answer = {
+                "suggestions": [{
+                    "rule_id": rule_id,
+                    "evidence_quote": "敏感性分析采用第8周访视作为替代分析时点。",
+                    "attribute": "访视时点",
+                    "primary_definition": "主要分析采用第12周访视",
+                    "sensitivity_definition": "敏感性分析采用第8周访视",
+                    "affected_step": "访视筛选",
+                    "rationale": "遵循 SAP 的替代访视要求",
+                    "before": "  if AVISIT='Week 12';",
+                    "after": "  if AVISIT='Week 8';",
+                    "field_references": ["ADLB.AVISIT"],
+                    "uncertainties": [],
+                }],
+                "request_id": "model-request-1",
+                "model": "test-model",
+                "provider_status_code": 200,
+            }
+            body = {
+                "no_clinical_data_attested": True,
+                "model_use_confirmed": True,
+                "primary_program_reviewed": True,
+                "confirmed_rule_ids": [rule_id],
+                "primary_program": payload["primary_program"],
+                "adjustment": payload["adjustment"],
+                "documents": encoded,
+            }
+            def submit(content, endpoint="sensitivity-ai-suggest"):
+                request = Request(
+                    f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/{endpoint}",
+                    data=json.dumps(content).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with urlopen(request, timeout=5) as response:
+                    return json.loads(response.read().decode())
+            with self.assertRaises(HTTPError) as error:
+                submit({**body, "documents": [encoded[-2]]}, "snapshot-primary-material")
+            self.assertEqual(error.exception.code, 400)
+            snapshot = submit({**body, "documents": [encoded[-1]]}, "snapshot-primary-material")
+            self.assertEqual(snapshot["source_file"], "primary_lab.sas")
+            self.assertIn("adam.adlb", snapshot["program"])
+            self.assertNotIn("\r", snapshot["program"])
+            self.assertFalse(snapshot["review"]["blockers"])
+            body["primary_program"] = {"text": snapshot["program"], "snapshot_id": snapshot["snapshot_id"], "sha256": snapshot["program_sha256"]}
+            with TemporaryDirectory() as tmp:
+                tracer = AITraceabilityManager(manifest_dir=Path(tmp))
+                with patch.dict("os.environ", {"LLM_MODEL": "test-model", "LLM_API_KEY": "test-key"}), patch("poc.server.get_tracer", return_value=tracer), patch("poc.server.review_with_model", return_value=model_answer) as review:
+                    with self.assertRaises(HTTPError) as error:
+                        submit({**body, "model_use_confirmed": False})
+                    self.assertEqual(error.exception.code, 400)
+                    review.assert_not_called()
+                    result = submit(body)
+                    context_docs = review.call_args.args[0]
+                    self.assertEqual(len(context_docs), 1)
+                    self.assertNotIn("EXCLUDE_FROM_MODEL_REQUEST", context_docs[0]["text"])
+                    # In a batch a second reviewed clause is context, not permission
+                    # to apply the model's edit to a different selected scenario.
+                    primary_doc = dict(filename="main_rule.txt", role="screened_rules", kind="txt",
+                                       text="主要分析采用第12周访视。")
+                    from poc.sdtm_review import _rule_candidates
+                    primary_id = _rule_candidates([primary_doc])[0]["id"]
+                    pair = dict(body, target_rule_id=rule_id, confirmed_rule_ids=[primary_id, rule_id],
+                                documents=[*encoded, {"filename": primary_doc["filename"], "role": primary_doc["role"],
+                                                     "content_base64": base64.b64encode(primary_doc["text"].encode()).decode()}],
+                                adjustment={**body["adjustment"], "primary_definition": primary_doc["text"],
+                                            "sensitivity_definition": documents[1]["text"]})
+                    with self.assertRaises(HTTPError):
+                        submit({**pair, "target_rule_id": primary_id})
+                    self.assertEqual(review.call_count, 1)
+                    self.assertEqual(submit(pair)["status"], "candidate_review_required")
+                    self.assertEqual(json.loads(review.call_args.args[0][0]["text"])["target_rule_id"], rule_id)
+                    with patch.dict(model_answer["suggestions"][0],
+                                    {"rule_id": primary_id, "evidence_quote": primary_doc["text"]}):
+                        self.assertEqual(submit(pair)["status"], "blocked_no_verified_candidate")
+                    model_answer["suggestions"][0]["field_references"] = ["ADLB.MADEUP"]
+                    self.assertEqual(submit(body)["status"], "blocked_no_verified_candidate")
+            self.assertEqual(result["status"], "candidate_review_required")
+            self.assertEqual(result["suggestions"][0]["rule_id"], rule_id)
+            self.assertTrue(result["suggestions"][0]["evidence_verified"])
+            self.assertTrue(result["suggestions"][0]["code_location_verified"])
+            self.assertTrue(result["model_invocation_id"])
+            self.assertRegex(result["prompt_sha256"], r"^[abcdef0-9]{64}$")
+            candidate = submit({**body, "patches": result["suggestions"]}, "generate-sensitivity-candidate")
+            self.assertIn("if AVISIT='Week 8';", candidate["program"])
+            self.assertIn("Week 12", candidate["diff"])
+            self.assertEqual(candidate["base_snapshot_id"], snapshot["snapshot_id"])
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=2)
+
     def _sdtm_documents(self):
         return [
             {"filename": "sdtm_define.xml", "kind": "xml", "role": "sdtm_define", "text": self.SDTM_DEFINE},
@@ -44,7 +289,7 @@ class CoreTests(unittest.TestCase):
     def _study_sensitivity_documents(self, include_adtr=True):
         fields = {
             "ADSL": ["USUBJID", "FASFL", "IRCEVFL", "COHORT", "DTHDT", "FNEWCDT", "CUTOFFDT", "ANLENDDT"],
-            "ADRS": ["USUBJID", "PARAMCD", "AVALC", "RSEVAL", "RSEVALID", "DTYPE", "ADT"],
+            "ADRS": ["USUBJID", "PARAMCD", "AVALC", "RSEVAL", "RSEVALID", "DTYPE", "ADT", "PARCAT1", "PARCAT2"],
         }
         if include_adtr:
             fields["ADTR"] = ["USUBJID", "PARAMCD", "PCHG", "AVISIT", "ADT", "TREVAL", "TREVALID", "TRGRPID"]
@@ -81,21 +326,15 @@ class CoreTests(unittest.TestCase):
     def _study_sensitivity_payload(self, docs=None):
         docs=docs or self._study_sensitivity_documents()
         rules=analyze_sdtm_review(docs)["rules"]
-        sensitivity_rule=next(rule for rule in rules if rule["name"]=="敏感性分析")
+        bullets = [r for r in rules if r["name"] == "主要疗效与应答" and "ORR evaluated by IRC" in r["text"]]
+        self.assertEqual(len(bullets), 3)
+        variants = dict(zip(("lugano_fas", "cheson_ircev", "lugano_ircev"), bullets))
         return {
-            "base_program_sha256":"b"*64,
-            "primary_program_reviewed":True,
-            "confirmed_rule_ids":[sensitivity_rule["id"]],
-            "variant_rule_ids":{
-                "lugano_fas":sensitivity_rule["id"],
-                "cheson_ircev":sensitivity_rule["id"],
-                "lugano_ircev":sensitivity_rule["id"],
-            },
-            "variant_evidence_quotes":{
-                "lugano_fas":"ORR evaluated by IRC (Lugano 2014 criteria) on FAS. ORR, BOR, maximum percent tumor reduction.",
-                "cheson_ircev":"ORR evaluated by IRC (Cheson 2007 criteria) on IRC efficacy evaluable set. ORR and BOR.",
-                "lugano_ircev":"ORR evaluated by IRC (Lugano 2014 criteria) on IRC efficacy evaluable set. ORR and BOR.",
-            },
+            "base_program_sha256": docs[-1]["sha256"],
+            "primary_program_reviewed": True,
+            "confirmed_rule_ids": [rule["id"] for rule in bullets],
+            "variant_rule_ids": {key: rule["id"] for key, rule in variants.items()},
+            "variant_evidence_quotes": {key: rule["text"].lstrip("• ") for key, rule in variants.items()},
             "common":{
                 "study_id":"STUDY-01","subject_variable":"USUBJID","cohort_variable":"COHORT",
                 "cohort_value":"Cohort 1","population_flag_value":"Y",
@@ -224,46 +463,96 @@ class CoreTests(unittest.TestCase):
                 "content_base64": base64.b64encode(b"REAL-001").decode("ascii"),
             })
 
-    def test_server_requires_uploaded_synthetic_file_and_completed_workflow(self):
-        import json
+    def test_study_orr_synthetic_demo_uses_current_rule_and_uploaded_rows(self):
+        import base64
+        from poc.documents import extract_document
+        from poc.study_orr_demo import run_study_orr_synthetic_demo
+
+        define = '''<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3"><Study><MetaDataVersion>
+        <ItemDef OID="IT.ADSL.USUBJID" Name="USUBJID" DataType="text"/><ItemDef OID="IT.ADSL.FASFL" Name="FASFL" DataType="text"/><ItemDef OID="IT.ADSL.IRCEVFL" Name="IRCEVFL" DataType="text"/><ItemDef OID="IT.ADSL.COHORT" Name="COHORT"/>
+        <ItemDef OID="IT.ADRS.USUBJID" Name="USUBJID" DataType="text"/><ItemDef OID="IT.ADRS.PARAMCD" Name="PARAMCD" DataType="text"/><ItemDef OID="IT.ADRS.AVALC" Name="AVALC"/><ItemDef OID="IT.ADRS.RSEVAL" Name="RSEVAL"/><ItemDef OID="IT.ADRS.RSEVALID" Name="RSEVALID"/><ItemDef OID="IT.ADRS.DTYPE" Name="DTYPE"/>
+        <ItemGroupDef OID="IG.ADSL" Name="ADSL"><ItemRef ItemOID="IT.ADSL.USUBJID"/><ItemRef ItemOID="IT.ADSL.FASFL"/><ItemRef ItemOID="IT.ADSL.IRCEVFL"/><ItemRef ItemOID="IT.ADSL.COHORT"/></ItemGroupDef>
+        <ItemGroupDef OID="IG.ADRS" Name="ADRS"><ItemRef ItemOID="IT.ADRS.USUBJID"/><ItemRef ItemOID="IT.ADRS.PARAMCD"/><ItemRef ItemOID="IT.ADRS.AVALC"/><ItemRef ItemOID="IT.ADRS.RSEVAL"/><ItemRef ItemOID="IT.ADRS.RSEVALID"/><ItemRef ItemOID="IT.ADRS.DTYPE"/></ItemGroupDef>
+        </MetaDataVersion></Study></ODM>'''
+        sap = '''5.2.8.1 Primary Efficacy Endpoint
+        ORR evaluated by IRC Cheson 2007 on FAS.
+        5.2.8.2. Sensitivity Analysis for Primary Efficacy Endpoint
+        Sensitivity analysis includes:
+        • ORR evaluated by IRC (Lugano 2014 criteria) on FAS. ORR and BOR.
+        • ORR evaluated by IRC (Cheson 2007 criteria) on IRC efficacy evaluable set. ORR and BOR.
+        • ORR evaluated by IRC (Lugano 2014 criteria) on IRC efficacy evaluable set. ORR and BOR.
+        5.2.8.3 Secondary Efficacy Endpoints'''
+        documents = []
+        for filename, text, role in (
+            ("demo_adam.xml", define, "adam_define"),
+            ("demo_sap.txt", sap, "screened_rules"),
+        ):
+            document = extract_document(filename, text.encode("utf-8"))
+            document["role"] = role
+            documents.append(document)
+        rules = analyze_sdtm_review(documents)["rules"]
+        rule = next(item for item in rules if item["name"] == "敏感性分析")
+        bullets = [item["id"] for item in rules if item["name"] == "主要疗效与应答" and item["text"].startswith("•")]
+        self.assertEqual(len(bullets), 3)
+        adsl = (
+            "USUBJID,FASFL,IRCEVFL,COHORT\n"
+            "SYN-001,Y,Y,C1\nSYN-002,Y,Y,C1\nSYN-003,Y,N,C1\nSYN-004,Y,N,C1\n"
+        )
+        adrs_rows = []
+        for subject, bor07, orr07, bor14, orr14 in (
+            ("SYN-001", "CR", "是", "PR", "是"),
+            ("SYN-002", "SD", "否", "CR", "是"),
+            ("SYN-003", "PR", "是", "PD", "否"),
+        ):
+            for parameter, response in (
+                ("BESTOR07", bor07), ("ORR07", orr07),
+                ("BESTOR14", bor14), ("ORR14", orr14),
+            ):
+                adrs_rows.append(f"{subject},{parameter},{response},独立评估者,肿瘤学家,派生")
+        adrs = "USUBJID,PARAMCD,AVALC,RSEVAL,RSEVALID,DTYPE\n" + "\n".join(adrs_rows) + "\n"
+
+        def upload(filename, content):
+            return {"filename": filename, "content_base64": base64.b64encode(content.encode("utf-8")).decode("ascii")}
+
+        payload = {
+            "confirmed_rule_ids": [rule["id"], *bullets], "sensitivity_rule_id": rule["id"],
+            "sap_variants_confirmed": True, "synthetic_data_confirmed": True,
+            "cohort_value": "C1", "assessor_value": "独立评估者", "assessor_id_value": "肿瘤学家",
+            "derived_type_value": "派生", "response_yes_value": "是",
+            "synthetic_adsl": upload("ADSL_demo.csv", adsl), "synthetic_adrs": upload("ADRS_demo.csv", adrs),
+        }
+        result = run_study_orr_synthetic_demo(documents, payload)
+        self.assertTrue(result["synthetic_only"])
+        self.assertEqual([(row["responders"], row["denominator"]) for row in result["analyses"]], [(2, 4), (2, 4), (1, 2), (2, 2)])
+        self.assertEqual(len(result["sensitivity_programs"]), 3)
+        self.assertIn("未运行 SAS", result["execution"])
+
+        payload["synthetic_adsl"] = upload("ADSL_demo.csv", adsl.replace("SYN-001", "REAL-001"))
+        with self.assertRaisesRegex(ValueError, "以 SYN- 开头"):
+            run_study_orr_synthetic_demo(documents, payload)
+
+    def test_server_removed_dedicated_synthetic_routes(self):
         from http.server import ThreadingHTTPServer
         from threading import Thread
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen
         from poc.server import Handler
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            body, candidate_program = self._synthetic_sensitivity_payload()
-            self.assertIn("exact binomial", candidate_program)
-            request = Request(
-                f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/sensitivity-demo",
-                data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urlopen(request, timeout=5) as response:
-                result = json.loads(response.read().decode("utf-8"))
-            self.assertEqual(result["synthetic_only"], True)
-            self.assertEqual(len(result["analyses"]), 4)
-            self.assertEqual(len(result["sensitivity_programs"]), 3)
-
-            body["synthetic_data_attested"] = False
-            blocked_request = Request(
-                f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/sensitivity-demo",
-                data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(HTTPError) as error:
-                urlopen(blocked_request, timeout=5)
-            self.assertEqual(error.exception.code, 400)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for route in ("sensitivity-demo", "study-orr-synthetic-demo"):
+                    request = Request(
+                        f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/{route}",
+                        data=b"{}", headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(request, timeout=5)
+                    self.assertEqual(error.exception.code, 404)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
     def test_model_call_history_is_sorted_by_timestamp(self):
         import json
@@ -464,9 +753,10 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(result["can_execute_or_validate_results"])
         self.assertTrue(checks["sap"]["ready"])
         self.assertNotIn("缺少文件页码", checks["sap"]["detail"])
-        self.assertTrue(any("主要结果 ORR 分析程序" in blocker for blocker in result["blockers"]))
+        self.assertTrue(any("程序复核" in blocker for blocker in result["blockers"]))
         self.assertTrue(checks["adam_definitions"]["ready"])
-        self.assertEqual(len(result["sensitivity_variants"]), 3)
+        self.assertFalse(checks["variants"]["ready"])
+        self.assertEqual(result["sensitivity_variants"], [])
 
     def test_sensitivity_readiness_does_not_combine_unrelated_adam_define_files(self):
         adsl_define = '''<ODM xmlns="http://www.cdisc.org/ns/odm/v1.3"><Study><MetaDataVersion>
@@ -499,12 +789,17 @@ class CoreTests(unittest.TestCase):
             [("FASFL","BESTOR14","ORR14"),("IRCEVFL","BESTOR07","ORR07"),("IRCEVFL","BESTOR14","ORR14")],
         )
         for program in result["programs"]:
-            self.assertIn("cl=exact",program["program"])
+            self.assertIn("if responders=0 then lower95=0;",program["program"])
+            self.assertIn("if responders=denominator then upper95=1;",program["program"])
+            self.assertIn("quantile('BETA',0.025,responders,denominator-responders+1)",program["program"])
+            self.assertIn("quantile('BETA',0.975,responders+1,denominator-responders)",program["program"])
             self.assertIn("work._sens_population",program["program"])
             self.assertIn("Missing",program["program"])
             self.assertIn("未运行",program["execution"])
             self.assertIn("未验证",program["validation"])
         self.assertTrue(result["programs"][0]["blockers"])
+        self.assertEqual(result["programs"][0]["outputs"], ["ORR", "BOR"])
+        self.assertIn("waterfall 图", result["programs"][0]["pending_outputs"])
         self.assertFalse(result["programs"][1]["blockers"])
         self.assertFalse(result["programs"][2]["blockers"])
 
@@ -516,21 +811,194 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(checks["tfl"]["ready"])
         self.assertFalse(checks["tfl"]["required_for_generation"])
 
+    def test_sensitivity_readiness_accepts_previous_stage_primary_snapshot(self):
+        docs=[item for item in self._study_sensitivity_documents() if item["role"]!="main_analysis_sas"]
+        result=assess_sensitivity_readiness(docs, primary_program_ready=True)
+        checks={item["key"]:item for item in result["checks"]}
+        self.assertTrue(checks["primary_program"]["ready"])
+        self.assertTrue(result["can_generate_study_program"])
+
+    def test_sensitivity_readiness_does_not_treat_explicit_poc_template_as_primary(self):
+        docs=self._study_sensitivity_documents()
+        docs[-1]["text"]='/* Auto-generated PoC template. 此程序为模板，需根据实际研究调整。 */\n'
+        result=assess_sensitivity_readiness(docs, primary_program_ready=True)
+        check=next(item for item in result["checks"] if item["key"]=="primary_program")
+        self.assertFalse(check["ready"])
+        self.assertIn("PoC 模板",check["detail"])
+        self.assertFalse(result["can_generate_study_program"])
+
+    def test_standard_upload_applies_identical_checks_to_any_named_source(self):
+        from poc.documents import extract_document
+        from poc.sensitivity import snapshot_uploaded_primary
+        docs = self._study_sensitivity_documents()
+        fixture = ROOT / "examples/standard_upload_sensitivity_demo/SAMPLE_PRIMARY_ORR_CHESON_FAS.sas"
+        data = fixture.read_bytes() + b"\n/* local edit */\n"
+        docs[-1] = {**extract_document("renamed.sas", data), "role": "main_analysis_sas"}
+        ready = assess_sensitivity_readiness(docs)
+        self.assertTrue(ready["can_generate_study_program"])
+        self.assertTrue(ready["test_source"])
+        snapshot = snapshot_uploaded_primary(docs[-1])
+        self.assertTrue(snapshot["test_source"])
+        self.assertFalse(snapshot["review"]["blockers"])
+        payload = self._study_sensitivity_payload(docs)
+        result = generate_study_sensitivity_programs(docs, payload)
+        self.assertTrue(result["test_source"])
+        self.assertEqual(result["primary_program_reference"], "renamed.sas")
+        self.assertEqual(len(result["programs"]), 3)
+        self.assertTrue(all("SOFTWARE TEST ONLY" in item["program"] for item in result["programs"]))
+        for item in result["programs"]:
+            self.assertIn("strip(r.PARCAT1)='IRC肿瘤评估结果'", item["program"])
+            self.assertIn(f"strip(r.PARCAT2)='{item['criterion']}'", item["program"])
+            self.assertIn("ADRS.PARCAT1 沿用主分析的取值 IRC肿瘤评估结果。", item["diff_summary"])
+            expected = ("ADRS.PARCAT2 从主分析的 Cheson 2007 改为 Lugano 2014。"
+                        if item["criterion"] == "Lugano 2014" else
+                        "ADRS.PARCAT2 沿用主分析的取值 Cheson 2007。")
+            self.assertEqual([s for s in item["diff_summary"] if "ADRS.PARCAT2" in s], [expected])
+
+        for source in (data, b"proc freq data=adam.adrs; run;"):
+            docs[-1] = {**extract_document("check.sas", source + b"\n%abort cancel;"), "role": "main_analysis_sas"}
+            self.assertFalse(assess_sensitivity_readiness(docs)["can_generate_study_program"])
+            with self.assertRaisesRegex(ValueError, "中止"):
+                generate_study_sensitivity_programs(docs, self._study_sensitivity_payload(docs))
+
+    def test_primary_program_conditional_input_guard_is_allowed_but_no_proc_or_data_is_not(self):
+        from poc.sdtm_review import primary_source_issues
+        self.assertFalse(primary_source_issues(
+            "/* %abort cancel; */ %if &n=0 %then %do; %abort cancel; %end; "
+            "proc freq data=adam.adrs; tables orr; run;"
+        ))
+        self.assertTrue(primary_source_issues("libname adam '&adam_path'; options mprint;"))
+
+    def test_orr_rejects_lugano_only_baseline_and_does_not_merge_define_versions(self):
+        docs = self._study_sensitivity_documents()
+        docs[-1]["text"] = "proc sql; select * from adam.adrs where paramcd='ORR14'; quit;"
+        self.assertFalse(assess_sensitivity_readiness(docs)["can_generate_study_program"])
+        with self.assertRaisesRegex(ValueError, "Cheson 2007"):
+            generate_study_sensitivity_programs(docs,self._study_sensitivity_payload(docs))
+        docs[-1]["text"] = "%let domain=adrs; data final; set sdtm.rs; paramcd='ORR07'; run; %ADaM_final(inds=final);"
+        with self.assertRaisesRegex(ValueError, "用于生成 ADRS"):
+            generate_study_sensitivity_programs(docs,self._study_sensitivity_payload(docs))
+        docs = self._study_sensitivity_documents()
+        define = docs[0]
+        docs[:1] = [
+            {**define, "filename":"v1.xml", "text":define["text"].replace('Name="ADSL"', 'Name="IGNORED"')},
+            {**define, "filename":"v2.xml", "text":define["text"].replace('Name="ADRS"', 'Name="IGNORED"')},
+        ]
+        with self.assertRaisesRegex(ValueError, "同一份 ADaM"):
+            generate_study_sensitivity_programs(docs,self._study_sensitivity_payload(docs))
+
+    def test_study_requires_confirmed_specific_rule_and_exact_quote_for_each_variant(self):
+        docs = self._study_sensitivity_documents()
+        payload = self._study_sensitivity_payload(docs)
+        headline = next(r for r in analyze_sdtm_review(docs)["rules"] if r["name"] == "敏感性分析")
+        payload["confirmed_rule_ids"] = [headline["id"]]
+        payload["variant_rule_ids"] = dict.fromkeys(payload["variant_rule_ids"], headline["id"])
+        with self.assertRaisesRegex(ValueError, "具体条款"):
+            generate_study_sensitivity_programs(docs, payload)
+        specific = self._study_sensitivity_payload(docs)
+        payload["confirmed_rule_ids"] += specific["confirmed_rule_ids"]
+        result = generate_study_sensitivity_programs(docs, payload)
+        self.assertEqual(result["confirmed_rule_ids"], sorted(specific["confirmed_rule_ids"]))
+        payload = self._study_sensitivity_payload(docs)
+        del payload["variant_evidence_quotes"]["cheson_ircev"]
+        with self.assertRaisesRegex(ValueError, "引文"):
+            generate_study_sensitivity_programs(docs, payload)
+        payload = self._study_sensitivity_payload(docs)
+        payload["variant_rule_ids"]["lugano_fas"] = payload["variant_rule_ids"]["lugano_ircev"]
+        with self.assertRaisesRegex(ValueError, "回查"):
+            generate_study_sensitivity_programs(docs, payload)
+
+    def test_study_evidence_handles_pdf_wrapping_and_binds_all_three_quotes(self):
+        docs = self._study_sensitivity_documents()
+        docs[1]["kind"] = "pdf"
+        docs[1]["text"] = docs[1]["text"].replace("on FAS.", "on FAS .").replace("evaluable set.", "evaluable\nset .")
+        payload = self._study_sensitivity_payload(docs)
+        result = generate_study_sensitivity_programs(docs, payload)
+        self.assertEqual(len(result["confirmed_rule_ids"]), 3)
+        for key in payload["variant_evidence_quotes"]:
+            updated = self._study_sensitivity_payload(docs)
+            updated["variant_evidence_quotes"][key] = updated["variant_evidence_quotes"][key].split(".")[0]
+            self.assertNotEqual(result["snapshot_id"], generate_study_sensitivity_programs(docs, updated)["snapshot_id"])
+
+    def test_standard_upload_test_source_uses_normal_readiness_route(self):
+        import base64, json
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        from urllib.request import Request, urlopen
+        from poc.server import Handler
+
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        thread=Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            docs=self._study_sensitivity_documents()
+            fixture_path=ROOT/"examples/standard_upload_sensitivity_demo/SAMPLE_PRIMARY_ORR_CHESON_FAS.sas"
+            encoded=[]
+            for item in docs:
+                if item["role"]=="main_analysis_sas":
+                    filename=fixture_path.name
+                    raw=fixture_path.read_bytes()
+                    role="main_analysis_sas"
+                else:
+                    filename=item["filename"]
+                    raw=item["text"].encode("utf-8")
+                    role=item["role"]
+                encoded.append({"filename":filename,"role":role,"content_base64":base64.b64encode(raw).decode("ascii")})
+            body={"documents":encoded,"no_clinical_data_attested":True}
+            request=Request(
+                f"http://127.0.0.1:{server.server_address[1]}/api/sdtm/sensitivity-readiness",
+                data=json.dumps(body).encode(),headers={"Content-Type":"application/json"},method="POST")
+            with urlopen(request,timeout=5) as response:
+                readiness=json.loads(response.read().decode("utf-8"))
+            self.assertTrue(readiness["can_generate_study_program"])
+            self.assertTrue(readiness["test_source"])
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=2)
+
+    def test_study_sensitivity_uses_previous_stage_program_snapshot_without_reupload(self):
+        import hashlib
+        docs=[item for item in self._study_sensitivity_documents() if item["role"]!="main_analysis_sas"]
+        payload=self._study_sensitivity_payload(self._study_sensitivity_documents())
+        source="/* reviewed primary analysis snapshot */\nproc freq data=adam.adrs; run;\n"
+        digest=hashlib.sha256(source.encode("utf-8")).hexdigest()
+        payload["primary_program"]={"text":source,"snapshot_id":"primary-snapshot-1","sha256":digest}
+        payload["base_program_sha256"]=digest
+        result=generate_study_sensitivity_programs(docs,payload)
+        self.assertEqual(result["primary_program_reference"],"primary-snapshot-1")
+        self.assertEqual(result["base_program_sha256"],digest)
+
     def test_sensitivity_readiness_locates_each_full_sap_variant_bullet(self):
         text=(
             "[PDF 第 29 页]\n5.2.8.2. Sensitivity Analysis for Primary Efficacy Endpoint\n"
-            "• ORR evaluated by IRC (Lugano 2014 criteria) on FAS. Full FAS outputs.\n"
-            "• ORR evaluated by IRC (Cheson 2007 criteria) on IRC efficacy evaluable set. ORR/BOR.\n"
-            "• ORR evaluated by IRC (Lugano 2014 criteria) on IRC efficacy evaluable set. ORR/BOR.\n"
+            "• ORR evaluated by IRC (Lugano 2014 criteria) on FAS. ORR, BOR, maximum\n"
+            "percent tumor reduction from baseline in target lesions will be summarized\n"
+            "using the same methods as described in Section 5.2.8.1;\n"
+            "• ORR evaluated by IRC (Cheson 2007 criteria) on IRC efficacy evaluable set. ORR\n"
+            "and BOR will be summarized using the same methods as described in Section 5.2.8.1;\n"
+            "• ORR evaluated by IRC (Lugano 2014 criteria) on IRC efficacy evaluable set. ORR\n"
+            "and BOR will be summarized using the same methods as described in Section 5.2.8.1.\n"
             "5.2.8.3. Secondary Efficacy Endpoints\n"
         )
-        result=assess_sensitivity_readiness([{"filename":"sap.pdf","kind":"pdf","role":"screened_rules","text":text}])
+        documents=[{"filename":"sap.pdf","kind":"pdf","role":"screened_rules","text":text}]
+        result=assess_sensitivity_readiness(documents)
         evidence=result["variant_evidence_candidates"]
         self.assertIn("lugano_fas",evidence)
         self.assertIn("cheson_ircev",evidence)
         self.assertIn("lugano_ircev",evidence)
-        self.assertIn("Lugano 2014 criteria",evidence["lugano_fas"]["quote"])
+        self.assertIn("percent tumor reduction from baseline in target lesions will be summarized using the same methods as described in Section 5.2.8.1",evidence["lugano_fas"]["quote"])
         self.assertEqual(evidence["cheson_ircev"]["location"],"PDF 第 29 页")
+        rules=analyze_sdtm_review(documents)["rules"]
+        complete_bullets=[rule["text"] for rule in rules if rule["name"]=="主要疗效与应答" and rule["location"]=="PDF 物理第 29 页"]
+        self.assertEqual(len(complete_bullets),3)
+        self.assertTrue(all("same methods as described in Section 5.2.8.1" in rule for rule in complete_bullets))
+        self.assertFalse(any("5.2.8.3. Secondary Efficacy Endpoints" in rule for rule in complete_bullets))
+        for phrase in (
+            "ORR evaluated by IRC (Lugano 2014 criteria) on FAS",
+            "ORR evaluated by IRC (Cheson 2007 criteria) on IRC efficacy evaluable set",
+            "ORR evaluated by IRC (Lugano 2014 criteria) on IRC efficacy evaluable set",
+        ):
+            matching=[rule for rule in rules if phrase.casefold() in rule["text"].casefold()]
+            self.assertEqual(len(matching),1)
+            self.assertEqual(matching[0]["name"],"主要疗效与应答")
 
     def test_study_sensitivity_generator_adds_tumor_outputs_only_with_full_confirmed_mapping(self):
         docs=self._study_sensitivity_documents()
@@ -573,7 +1041,7 @@ class CoreTests(unittest.TestCase):
     def test_study_sensitivity_generator_blocks_missing_primary_or_define_fields(self):
         docs=self._study_sensitivity_documents()
         docs=[doc for doc in docs if doc["role"]!="main_analysis_sas"]
-        with self.assertRaisesRegex(ValueError,"恰好登记一份"):
+        with self.assertRaisesRegex(ValueError,"程序复核"):
             generate_study_sensitivity_programs(docs,self._study_sensitivity_payload(self._study_sensitivity_documents()))
 
         docs=self._study_sensitivity_documents()
@@ -947,7 +1415,8 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(explanation_manifest["task_type"], "sas_explanation")
             self.assertEqual(explanation_manifest["input_materials"][0]["role"], "applicant_sas")
 
-            with patch("poc.agent.get_tracer", return_value=tracer), patch("poc.agent.review_with_model", return_value={"comparisons": [{
+            with patch.dict("os.environ", {"LLM_MODEL": "test-model", "LLM_API_KEY": "test-key"}), \
+                    patch("poc.agent.get_tracer", return_value=tracer), patch("poc.agent.review_with_model", return_value={"comparisons": [{
                 "rule_source": rule_path.name,
                 "rule_quote": "主要疗效按随机分组进行分析",
                 "sas_source": sas_path.name,

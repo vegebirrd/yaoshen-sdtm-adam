@@ -1,1 +1,48 @@
-[]
+[
+  {
+    "material_id": "define.xml",
+    "material_role": "adam_define",
+    "old_sha256": "28979da811cc9e43ffc5933816ed94a03c9f6f5c4692e154a8d457544e66314d",
+    "new_sha256": "9456108b83e97d4fdab75aa98c8a8dc81b8371b05bda1e06d6095f264ed916f6",
+    "changed_at": "2026-12-17T17:10:20.101284",
+    "affected_mappings": [],
+    "affected_rules": [],
+    "affected_programs": [],
+    "affected_sensitivity_programs": [],
+    "revalidated_items": {},
+    "change_summary": {
+      "type": "define.xml更新",
+      "affected_edges_count": 0,
+      "affected_edges_sample": [],
+      "affected_mappings_count": 0,
+      "affected_programs_count": 0,
+      "recommendation": "请重新核验受影响的变量映射和生成程序，确保它们仍与更新后的define.xml一致。"
+    }
+  },
+  {
+    "material_id": "define.xml",
+    "material_role": "adam_define",
+    "old_sha256": "9456108b83e97d4fdab75aa98c8a8dc81b8371b05bda1e06d6095f264ed916f6",
+    "new_sha256": "28979da811cc9e43ffc5933816ed94a03c9f6f5c4692e154a8d457544e66314d",
+    "changed_at": "2026-12-17T20:13:33.818311",
+    "affected_mappings": [],
+    "affected_rules": [],
+    "affected_programs": [],
+    "affected_sensitivity_programs": [],
+    "revalidated_items": {},
+    "change_summary": {
+      "type": "define.xml更新",
+      "affected_edges_count": 926,
+      "affected_edges_sample": [
+        "SDTM@9456108b83e9.DM.STUDYID → ADaM@28979da811cc.ADSL.STUDYID",
+        "SDTM@9456108b83e9.DM.USUBJID → ADaM@28979da811cc.ADSL.USUBJID",
+        "SDTM@9456108b83e9.DM.SUBJID → ADaM@28979da811cc.ADSL.SUBJID",
+        "SDTM@9456108b83e9.DM.SITEID → ADaM@28979da811cc.ADSL.SITEID",
+        "SDTM@9456108b83e9.DM.AGE → ADaM@28979da811cc.ADSL.AGE"
+      ],
+      "affected_mappings_count": 0,
+      "affected_programs_count": 0,
+      "recommendation": "请重新核验受影响的变量映射和生成程序，确保它们仍与更新后的define.xml一致。"
+    }
+  }
+]
